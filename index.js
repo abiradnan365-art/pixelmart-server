@@ -89,6 +89,118 @@ app.get("/", (req, res) => {
   res.send("Hello from the server!");
 });
 
+app.get("/api/home", async (req, res) => {
+  try {
+    const approvedMatch = { status: "approved" };
+    const publicProductProjection = { downloadFileUrl: 0, downloadUrl: 0 };
+
+    const [
+      categories,
+      featured,
+      trending,
+      topSellers,
+      statsAgg,
+      reviewCollections,
+    ] = await Promise.all([
+      products
+        .aggregate([
+          { $match: approvedMatch },
+          { $group: { _id: "$category", count: { $sum: 1 } } },
+          { $project: { _id: 0, category: "$_id", count: 1 } },
+          { $sort: { count: -1, category: 1 } },
+        ])
+        .toArray(),
+      products
+        .find(approvedMatch, { projection: publicProductProjection })
+        .sort({ featured: -1, createdAt: -1, _id: -1 })
+        .limit(6)
+        .toArray(),
+      products
+        .find(approvedMatch, { projection: publicProductProjection })
+        .sort({ totalSales: -1, createdAt: -1, _id: -1 })
+        .limit(6)
+        .toArray(),
+      products
+        .aggregate([
+          { $match: approvedMatch },
+          {
+            $group: {
+              _id: { $ifNull: ["$sellerEmail", "$sellerName"] },
+              sellerId: { $first: "$sellerId" },
+              name: { $first: "$sellerName" },
+              totalProducts: { $sum: 1 },
+              totalSales: { $sum: { $ifNull: ["$totalSales", 0] } },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              sellerId: 1,
+              name: { $ifNull: ["$name", "PixelMart Seller"] },
+              totalProducts: 1,
+              totalSales: 1,
+            },
+          },
+          { $sort: { totalSales: -1, totalProducts: -1, name: 1 } },
+          { $limit: 6 },
+        ])
+        .toArray(),
+      products
+        .aggregate([
+          { $match: approvedMatch },
+          {
+            $group: {
+              _id: null,
+              totalProducts: { $sum: 1 },
+              totalSales: { $sum: { $ifNull: ["$totalSales", 0] } },
+              sellers: {
+                $addToSet: { $ifNull: ["$sellerEmail", "$sellerName"] },
+              },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              totalProducts: 1,
+              totalSales: 1,
+              totalSellers: { $size: "$sellers" },
+            },
+          },
+        ])
+        .toArray(),
+      database.listCollections({ name: "reviews" }).toArray(),
+    ]);
+
+    const reviews =
+      reviewCollections.length > 0
+        ? await database
+            .collection("reviews")
+            .find({})
+            .sort({ createdAt: -1, _id: -1 })
+            .limit(6)
+            .toArray()
+        : [];
+
+    const stats = statsAgg[0] ?? {
+      totalProducts: 0,
+      totalSellers: 0,
+      totalSales: 0,
+    };
+
+    return res.status(200).json({
+      categories,
+      featured,
+      trending,
+      topSellers,
+      stats,
+      reviews,
+    });
+  } catch (error) {
+    console.error("Failed to load homepage data:", error);
+    return res.status(500).json({ message: "Failed to load homepage data." });
+  }
+});
+
 app.get("/users", async (req, res) => {
   const cursor = users.find({});
   const result = await cursor.toArray();
