@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import 'dotenv/config';
-import { MongoClient } from 'mongodb';
+import { MongoClient, ObjectId } from 'mongodb';
 
 const app = express(); 
 const port = process.env.PORT || 5000;
@@ -33,6 +33,9 @@ const PRODUCT_CATEGORIES = [
   "E-books",
   "Source Code",
 ];
+
+const ADMIN_PRODUCT_STATUS_FILTERS = ["pending", "approved", "rejected", "all"];
+const ADMIN_PRODUCT_MUTATION_STATUSES = ["approved", "rejected"];
 
 const PRODUCT_SORTS = {
   newest: { createdAt: -1, _id: -1 },
@@ -141,7 +144,7 @@ app.get("/api/products", async (req, res) => {
     const total = await products.countDocuments(filter);
     const totalPages = Math.ceil(total / limit);
     const productList = await products
-      .find(filter)
+      .find(filter, { projection: { downloadFileUrl: 0, downloadUrl: 0 } })
       .sort(PRODUCT_SORTS[sort])
       .skip((page - 1) * limit)
       .limit(limit)
@@ -177,6 +180,30 @@ app.get("/api/products/mine", async (req, res) => {
   } catch (error) {
     console.error("Failed to load seller products:", error);
     return res.status(500).json({ message: "Failed to load seller products." });
+  }
+});
+
+app.get("/api/products/:id", async (req, res) => {
+  try {
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const product = await products.findOne(
+      { _id: new ObjectId(id), status: "approved" },
+      { projection: { downloadFileUrl: 0, downloadUrl: 0 } },
+    );
+
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    return res.status(200).json(product);
+  } catch (error) {
+    console.error("Failed to load product details:", error);
+    return res.status(500).json({ message: "Failed to load product details." });
   }
 });
 
@@ -284,6 +311,97 @@ app.post("/api/products", async (req, res) => {
   } catch (error) {
     console.error("Failed to create product:", error);
     return res.status(500).json({ message: "Failed to create product." });
+  }
+});
+
+async function requireAdminByEmail(rawEmail) {
+  const normalizedEmail =
+    typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+  if (!normalizedEmail) {
+    return null;
+  }
+
+  const account = await users.findOne({ email: normalizedEmail });
+
+  if (!account || String(account.role || "").trim().toLowerCase() !== "admin") {
+    return null;
+  }
+
+  return account;
+}
+
+app.get("/api/admin/products", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const rawStatus =
+      typeof req.query.status === "string"
+        ? req.query.status.trim().toLowerCase()
+        : "all";
+    const status = rawStatus || "all";
+
+    if (!ADMIN_PRODUCT_STATUS_FILTERS.includes(status)) {
+      return res.status(400).json({
+        message: "Status must be one of: pending, approved, rejected, all.",
+      });
+    }
+
+    const filter = status === "all" ? {} : { status };
+    const adminProducts = await products
+      .find(filter, { projection: { downloadFileUrl: 0, downloadUrl: 0 } })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    return res.status(200).json(adminProducts);
+  } catch (error) {
+    console.error("Failed to load admin products:", error);
+    return res.status(500).json({ message: "Failed to load admin products." });
+  }
+});
+
+app.patch("/api/admin/products/:id/status", async (req, res) => {
+  try {
+    const { email, status } = req.body ?? {};
+    const adminAccount = await requireAdminByEmail(email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const normalizedStatus =
+      typeof status === "string" ? status.trim().toLowerCase() : "";
+
+    if (!ADMIN_PRODUCT_MUTATION_STATUSES.includes(normalizedStatus)) {
+      return res.status(400).json({
+        message: "Status must be 'approved' or 'rejected'.",
+      });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const updatedProduct = await products.findOneAndUpdate(
+      { _id: new ObjectId(id) },
+      { $set: { status: normalizedStatus, updatedAt: new Date() } },
+      {
+        returnDocument: "after",
+        projection: { downloadFileUrl: 0, downloadUrl: 0 },
+      },
+    );
+
+    if (!updatedProduct) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    return res.status(200).json(updatedProduct);
+  } catch (error) {
+    console.error("Failed to update product status:", error);
+    return res.status(500).json({ message: "Failed to update product status." });
   }
 });
 
