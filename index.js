@@ -66,8 +66,10 @@ await Promise.all([
   products.createIndex({ status: 1 }),
   products.createIndex({ createdAt: -1 }),
   products.createIndex({ totalSales: -1 }),
+  products.createIndex({ sellerEmail: 1, status: 1 }),
   orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
   orders.createIndex({ buyerEmail: 1, productId: 1 }),
+  orders.createIndex({ buyerEmail: 1, status: 1, createdAt: -1 }),
   orders.createIndex({ sellerEmail: 1, status: 1, createdAt: -1 }),
   orders.createIndex({ status: 1, createdAt: -1 }),
   orders.createIndex({ createdAt: -1 }),
@@ -2310,6 +2312,292 @@ app.get("/api/seller/earnings", async (req, res) => {
   } catch (error) {
     console.error("Failed to load seller earnings:", error);
     return res.status(500).json({ message: "Failed to load seller earnings." });
+  }
+});
+
+async function requireBuyerByEmail(rawEmail) {
+  const normalizedEmail =
+    typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+  if (!normalizedEmail) {
+    return null;
+  }
+
+  const account = await users.findOne({ email: normalizedEmail });
+
+  if (!account || String(account.role || "").trim().toLowerCase() !== "buyer") {
+    return null;
+  }
+
+  return account;
+}
+
+app.get("/api/dashboard/buyer", async (req, res) => {
+  try {
+    const buyerAccount = await requireBuyerByEmail(req.query.email);
+    if (!buyerAccount) {
+      return res.status(403).json({ message: "Buyer access required." });
+    }
+
+    const buyerEmail = String(buyerAccount.email || "").trim().toLowerCase();
+    const wishlistIds = Array.isArray(buyerAccount.wishlist)
+      ? [
+          ...new Set(
+            buyerAccount.wishlist
+              .map((id) => String(id).trim())
+              .filter((id) => ObjectId.isValid(id)),
+          ),
+        ]
+      : [];
+    const recentFirstWishlistIds = wishlistIds
+      .slice()
+      .reverse()
+      .map((id) => new ObjectId(id));
+
+    const [orderDashboard, buyerReviewsCount, wishlistDashboard] =
+      await Promise.all([
+        orders
+          .aggregate([
+            { $match: { buyerEmail, status: "paid" } },
+            {
+              $facet: {
+                summary: [
+                  {
+                    $group: {
+                      _id: null,
+                      totalPaidOrders: { $sum: 1 },
+                      totalSpent: { $sum: { $ifNull: ["$amount", 0] } },
+                    },
+                  },
+                  {
+                    $project: {
+                      _id: 0,
+                      totalPaidOrders: 1,
+                      totalSpent: { $round: ["$totalSpent", 2] },
+                    },
+                  },
+                ],
+                recentOrders: [
+                  { $sort: { createdAt: -1, _id: -1 } },
+                  { $limit: 5 },
+                  {
+                    $project: {
+                      _id: 1,
+                      productId: 1,
+                      productTitle: 1,
+                      productImage: 1,
+                      category: 1,
+                      amount: 1,
+                      status: 1,
+                      createdAt: 1,
+                    },
+                  },
+                ],
+              },
+            },
+          ])
+          .toArray(),
+        reviews.countDocuments({ buyerEmail }),
+        products
+          .aggregate([
+            {
+              $match: {
+                _id: { $in: recentFirstWishlistIds },
+                status: "approved",
+              },
+            },
+            {
+              $facet: {
+                count: [{ $count: "count" }],
+                recentWishlistProducts: [
+                  {
+                    $addFields: {
+                      __wishlistOrder: {
+                        $indexOfArray: [recentFirstWishlistIds, "$_id"],
+                      },
+                    },
+                  },
+                  { $sort: { __wishlistOrder: 1 } },
+                  { $limit: 4 },
+                  {
+                    $project: {
+                      _id: 1,
+                      title: 1,
+                      image: 1,
+                      category: 1,
+                      price: 1,
+                      rating: 1,
+                      totalSales: 1,
+                      sellerName: 1,
+                    },
+                  },
+                ],
+              },
+            },
+          ])
+          .toArray(),
+      ]);
+
+    const orderData = orderDashboard[0] ?? {};
+    const orderSummary = orderData.summary?.[0] ?? {};
+    const wishlistData = wishlistDashboard[0] ?? {};
+
+    return res.status(200).json({
+      totalPaidOrders: orderSummary.totalPaidOrders ?? 0,
+      totalSpent: orderSummary.totalSpent ?? 0,
+      wishlistCount: wishlistData.count?.[0]?.count ?? 0,
+      reviewsCount: buyerReviewsCount,
+      recentOrders: orderData.recentOrders ?? [],
+      recentWishlistProducts: wishlistData.recentWishlistProducts ?? [],
+    });
+  } catch (error) {
+    console.error("Failed to load buyer dashboard:", error);
+    return res.status(500).json({ message: "Failed to load buyer dashboard." });
+  }
+});
+
+app.get("/api/dashboard/seller", async (req, res) => {
+  try {
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+
+    const [productDashboard, salesDashboard] = await Promise.all([
+      products
+        .aggregate([
+          { $match: { sellerEmail } },
+          {
+            $facet: {
+              summary: [
+                {
+                  $group: {
+                    _id: null,
+                    totalProducts: { $sum: 1 },
+                    approvedProducts: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "approved"] }, 1, 0],
+                      },
+                    },
+                    pendingProducts: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "pending"] }, 1, 0],
+                      },
+                    },
+                    rejectedProducts: {
+                      $sum: {
+                        $cond: [{ $eq: ["$status", "rejected"] }, 1, 0],
+                      },
+                    },
+                    averageProductRating: {
+                      $avg: { $ifNull: ["$rating", 0] },
+                    },
+                  },
+                },
+                {
+                  $project: {
+                    _id: 0,
+                    totalProducts: 1,
+                    approvedProducts: 1,
+                    pendingProducts: 1,
+                    rejectedProducts: 1,
+                    averageProductRating: {
+                      $round: ["$averageProductRating", 2],
+                    },
+                  },
+                },
+              ],
+              topProduct: [
+                { $sort: { totalSales: -1, createdAt: -1, _id: -1 } },
+                { $limit: 1 },
+                {
+                  $project: {
+                    _id: 1,
+                    title: 1,
+                    image: 1,
+                    category: 1,
+                    price: 1,
+                    totalSales: 1,
+                    rating: 1,
+                    status: 1,
+                  },
+                },
+              ],
+            },
+          },
+        ])
+        .toArray(),
+      orders
+        .aggregate([
+          { $match: { sellerEmail, status: "paid" } },
+          {
+            $facet: {
+              summary: [
+                {
+                  $group: {
+                    _id: null,
+                    paidSalesCount: { $sum: 1 },
+                    grossSales: { $sum: { $ifNull: ["$amount", 0] } },
+                  },
+                },
+                {
+                  $project: {
+                    _id: 0,
+                    paidSalesCount: 1,
+                    grossSales: { $round: ["$grossSales", 2] },
+                    totalEarning: {
+                      $round: [{ $multiply: ["$grossSales", 0.9] }, 2],
+                    },
+                  },
+                },
+              ],
+              recentSales: [
+                { $sort: { createdAt: -1, _id: -1 } },
+                { $limit: 5 },
+                {
+                  $project: {
+                    _id: 1,
+                    productId: 1,
+                    productTitle: 1,
+                    productImage: 1,
+                    buyerName: 1,
+                    buyerEmail: 1,
+                    amount: 1,
+                    commission: 1,
+                    sellerEarning: 1,
+                    status: 1,
+                    createdAt: 1,
+                  },
+                },
+              ],
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const productData = productDashboard[0] ?? {};
+    const productSummary = productData.summary?.[0] ?? {};
+    const salesData = salesDashboard[0] ?? {};
+    const salesSummary = salesData.summary?.[0] ?? {};
+
+    return res.status(200).json({
+      totalProducts: productSummary.totalProducts ?? 0,
+      approvedProducts: productSummary.approvedProducts ?? 0,
+      pendingProducts: productSummary.pendingProducts ?? 0,
+      rejectedProducts: productSummary.rejectedProducts ?? 0,
+      paidSalesCount: salesSummary.paidSalesCount ?? 0,
+      grossSales: salesSummary.grossSales ?? 0,
+      totalEarning: salesSummary.totalEarning ?? 0,
+      averageProductRating: productSummary.averageProductRating ?? 0,
+      recentSales: salesData.recentSales ?? [],
+      topProduct: productData.topProduct?.[0] ?? null,
+    });
+  } catch (error) {
+    console.error("Failed to load seller dashboard:", error);
+    return res.status(500).json({ message: "Failed to load seller dashboard." });
   }
 });
 
