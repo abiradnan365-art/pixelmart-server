@@ -33,6 +33,7 @@ const products = database.collection("products");
 const orders = database.collection("orders");
 const payments = database.collection("payments");
 const reviews = database.collection("reviews");
+const sellerApplications = database.collection("sellerApplications");
 
 const PRODUCT_CATEGORIES = [
   "UI Kits",
@@ -66,6 +67,8 @@ await Promise.all([
   payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
   reviews.createIndex({ productId: 1, createdAt: -1 }),
   reviews.createIndex({ buyerEmail: 1, productId: 1 }, { unique: true }),
+  sellerApplications.createIndex({ applicantEmail: 1, status: 1 }),
+  sellerApplications.createIndex({ status: 1, createdAt: -1 }),
 ]);
 
 function escapeRegex(value) {
@@ -995,6 +998,200 @@ app.get("/api/reviews/mine", async (req, res) => {
   } catch (error) {
     console.error("Failed to load buyer reviews:", error);
     return res.status(500).json({ message: "Failed to load your reviews." });
+  }
+});
+
+app.post("/api/seller-applications", async (req, res) => {
+  try {
+    const { email, shopName, description, portfolioUrl } = req.body ?? {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const normalizedShopName =
+      typeof shopName === "string" ? shopName.trim() : "";
+    const normalizedDescription =
+      typeof description === "string" ? description.trim() : "";
+    const normalizedPortfolioUrl =
+      typeof portfolioUrl === "string" ? portfolioUrl.trim() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Applicant email is required." });
+    }
+
+    if (!normalizedShopName) {
+      return res.status(400).json({ message: "Shop name is required." });
+    }
+
+    if (!normalizedDescription) {
+      return res.status(400).json({ message: "Description is required." });
+    }
+
+    if (
+      normalizedPortfolioUrl &&
+      !isValidHttpUrl(normalizedPortfolioUrl)
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Portfolio URL must be a valid http(s) URL." });
+    }
+
+    const applicant = await users.findOne({ email: normalizedEmail });
+    if (!applicant) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can apply to become a seller." });
+    }
+
+    const existingApplication = await sellerApplications.findOne({
+      applicantEmail: normalizedEmail,
+      status: { $in: ["pending", "approved"] },
+    });
+    if (existingApplication) {
+      return res.status(409).json({
+        message:
+          "You already have a pending or approved seller application.",
+      });
+    }
+
+    if (String(applicant.role || "").trim().toLowerCase() !== "buyer") {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can apply to become a seller." });
+    }
+
+    const applicationDoc = {
+      applicantName: applicant.name || "PixelMart Buyer",
+      applicantEmail: normalizedEmail,
+      shopName: normalizedShopName,
+      description: normalizedDescription,
+      portfolioUrl: normalizedPortfolioUrl,
+      status: "pending",
+      createdAt: new Date(),
+    };
+
+    const result = await sellerApplications.insertOne(applicationDoc);
+
+    return res.status(201).json({
+      ...applicationDoc,
+      _id: result.insertedId,
+    });
+  } catch (error) {
+    console.error("Failed to submit seller application:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to submit seller application." });
+  }
+});
+
+app.get("/api/seller-applications/mine", async (req, res) => {
+  try {
+    const rawEmail = req.query.email;
+    const normalizedEmail =
+      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Applicant email is required." });
+    }
+
+    const application = await sellerApplications.findOne(
+      { applicantEmail: normalizedEmail },
+      { sort: { createdAt: -1, _id: -1 } },
+    );
+
+    return res.status(200).json(application);
+  } catch (error) {
+    console.error("Failed to load seller application:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to load seller application." });
+  }
+});
+
+app.get("/api/admin/seller-applications", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const rawStatus =
+      typeof req.query.status === "string"
+        ? req.query.status.trim().toLowerCase()
+        : "all";
+    const status = rawStatus || "all";
+
+    if (!ADMIN_PRODUCT_STATUS_FILTERS.includes(status)) {
+      return res.status(400).json({
+        message: "Status must be one of: pending, approved, rejected, all.",
+      });
+    }
+
+    const filter = status === "all" ? {} : { status };
+    const applications = await sellerApplications
+      .find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    return res.status(200).json(applications);
+  } catch (error) {
+    console.error("Failed to load seller applications:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to load seller applications." });
+  }
+});
+
+app.patch("/api/admin/seller-applications/:id/status", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.body?.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    const nextStatus =
+      typeof req.body?.status === "string"
+        ? req.body.status.trim().toLowerCase()
+        : "";
+
+    if (!ADMIN_PRODUCT_MUTATION_STATUSES.includes(nextStatus)) {
+      return res
+        .status(400)
+        .json({ message: "Status must be either approved or rejected." });
+    }
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Application not found." });
+    }
+
+    const application = await sellerApplications.findOne({
+      _id: new ObjectId(id),
+    });
+    if (!application) {
+      return res.status(404).json({ message: "Application not found." });
+    }
+
+    const updatedApplication = await sellerApplications.findOneAndUpdate(
+      { _id: application._id },
+      { $set: { status: nextStatus, updatedAt: new Date() } },
+      { returnDocument: "after" },
+    );
+
+    if (nextStatus === "approved") {
+      await users.updateOne(
+        { email: application.applicantEmail },
+        { $set: { role: "seller" } },
+      );
+    }
+
+    return res.status(200).json(updatedApplication ?? {
+      ...application,
+      status: nextStatus,
+    });
+  } catch (error) {
+    console.error("Failed to update seller application status:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to update seller application status." });
   }
 });
 
