@@ -55,6 +55,8 @@ const PRODUCT_SORTS = {
 
 const DEFAULT_PRODUCTS_LIMIT = 9;
 const MAX_PRODUCTS_LIMIT = 100;
+const DEFAULT_ADMIN_RECORDS_LIMIT = 10;
+const MAX_ADMIN_RECORDS_LIMIT = 100;
 
 await Promise.all([
   products.createIndex({ category: 1 }),
@@ -64,7 +66,12 @@ await Promise.all([
   orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
   orders.createIndex({ buyerEmail: 1, productId: 1 }),
   orders.createIndex({ sellerEmail: 1, status: 1, createdAt: -1 }),
+  orders.createIndex({ status: 1, createdAt: -1 }),
+  orders.createIndex({ createdAt: -1 }),
   payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+  payments.createIndex({ status: 1, createdAt: -1 }),
+  payments.createIndex({ buyerEmail: 1, createdAt: -1 }),
+  payments.createIndex({ sellerEmail: 1, createdAt: -1 }),
   reviews.createIndex({ productId: 1, createdAt: -1 }),
   reviews.createIndex({ buyerEmail: 1, productId: 1 }, { unique: true }),
   sellerApplications.createIndex({ applicantEmail: 1, status: 1 }),
@@ -525,6 +532,383 @@ app.patch("/api/admin/products/:id/status", async (req, res) => {
   } catch (error) {
     console.error("Failed to update product status:", error);
     return res.status(500).json({ message: "Failed to update product status." });
+  }
+});
+
+app.get("/api/admin/stats", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const [
+      userStatsAgg,
+      productStatsAgg,
+      orderSummaryAgg,
+      totalReviews,
+      pendingSellerApplications,
+      recentOrders,
+      topProducts,
+      topSellers,
+    ] = await Promise.all([
+      users
+        .aggregate([
+          {
+            $facet: {
+              total: [{ $count: "count" }],
+              buyers: [{ $match: { role: "buyer" } }, { $count: "count" }],
+              sellers: [{ $match: { role: "seller" } }, { $count: "count" }],
+            },
+          },
+        ])
+        .toArray(),
+      products
+        .aggregate([
+          {
+            $facet: {
+              total: [{ $count: "count" }],
+              pending: [
+                { $match: { status: "pending" } },
+                { $count: "count" },
+              ],
+            },
+          },
+        ])
+        .toArray(),
+      orders
+        .aggregate([
+          { $match: { status: "paid" } },
+          {
+            $group: {
+              _id: null,
+              paidOrders: { $sum: 1 },
+              grossRevenue: { $sum: { $ifNull: ["$amount", 0] } },
+              platformCommission: {
+                $sum: { $ifNull: ["$commission", 0] },
+              },
+              sellerPayouts: {
+                $sum: { $ifNull: ["$sellerEarning", 0] },
+              },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              paidOrders: 1,
+              grossRevenue: { $round: ["$grossRevenue", 2] },
+              platformCommission: { $round: ["$platformCommission", 2] },
+              sellerPayouts: { $round: ["$sellerPayouts", 2] },
+            },
+          },
+        ])
+        .toArray(),
+      reviews.countDocuments({}),
+      sellerApplications.countDocuments({ status: "pending" }),
+      orders
+        .find(
+          {},
+          {
+            projection: {
+              _id: 1,
+              productId: 1,
+              productTitle: 1,
+              productImage: 1,
+              buyerEmail: 1,
+              sellerEmail: 1,
+              amount: 1,
+              commission: 1,
+              sellerEarning: 1,
+              status: 1,
+              createdAt: 1,
+            },
+          },
+        )
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(5)
+        .toArray(),
+      products
+        .aggregate([
+          { $sort: { totalSales: -1, createdAt: -1, _id: -1 } },
+          { $limit: 5 },
+          {
+            $project: {
+              _id: 1,
+              title: 1,
+              image: 1,
+              category: 1,
+              price: 1,
+              totalSales: 1,
+              sellerName: 1,
+              status: 1,
+            },
+          },
+        ])
+        .toArray(),
+      orders
+        .aggregate([
+          { $match: { status: "paid" } },
+          { $sort: { createdAt: -1, _id: -1 } },
+          {
+            $group: {
+              _id: { $toLower: { $ifNull: ["$sellerEmail", ""] } },
+              sellerName: { $first: "$sellerName" },
+              paidOrders: { $sum: 1 },
+              grossSales: { $sum: { $ifNull: ["$amount", 0] } },
+              commission: { $sum: { $ifNull: ["$commission", 0] } },
+              sellerEarning: {
+                $sum: { $ifNull: ["$sellerEarning", 0] },
+              },
+            },
+          },
+          { $sort: { grossSales: -1, paidOrders: -1, _id: 1 } },
+          { $limit: 5 },
+          {
+            $project: {
+              _id: 0,
+              sellerEmail: "$_id",
+              sellerName: 1,
+              paidOrders: 1,
+              grossSales: { $round: ["$grossSales", 2] },
+              commission: { $round: ["$commission", 2] },
+              sellerEarning: { $round: ["$sellerEarning", 2] },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+
+    const userStats = userStatsAgg[0] ?? {};
+    const productStats = productStatsAgg[0] ?? {};
+    const orderSummary = orderSummaryAgg[0] ?? {};
+
+    return res.status(200).json({
+      totalUsers: userStats.total?.[0]?.count ?? 0,
+      buyers: userStats.buyers?.[0]?.count ?? 0,
+      sellers: userStats.sellers?.[0]?.count ?? 0,
+      products: productStats.total?.[0]?.count ?? 0,
+      pendingProducts: productStats.pending?.[0]?.count ?? 0,
+      paidOrders: orderSummary.paidOrders ?? 0,
+      grossRevenue: orderSummary.grossRevenue ?? 0,
+      platformCommission: orderSummary.platformCommission ?? 0,
+      sellerPayouts: orderSummary.sellerPayouts ?? 0,
+      totalReviews,
+      pendingSellerApplications,
+      recentOrders,
+      topProducts,
+      topSellers,
+    });
+  } catch (error) {
+    console.error("Failed to load admin stats:", error);
+    return res.status(500).json({ message: "Failed to load admin stats." });
+  }
+});
+
+app.get("/api/admin/orders", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const rawStatus =
+      typeof req.query.status === "string"
+        ? req.query.status.trim().toLowerCase()
+        : "all";
+    const status = rawStatus || "all";
+    const rawPage =
+      typeof req.query.page === "string"
+        ? Number.parseInt(req.query.page, 10)
+        : Number.NaN;
+    const rawLimit =
+      typeof req.query.limit === "string"
+        ? Number.parseInt(req.query.limit, 10)
+        : Number.NaN;
+    const page =
+      Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit =
+      Number.isInteger(rawLimit) && rawLimit > 0
+        ? Math.min(rawLimit, MAX_ADMIN_RECORDS_LIMIT)
+        : DEFAULT_ADMIN_RECORDS_LIMIT;
+
+    const filter = {};
+    if (status !== "all") {
+      filter.status = status;
+    }
+    if (search) {
+      const searchPattern = new RegExp(escapeRegex(search), "i");
+      filter.$or = [
+        { productTitle: searchPattern },
+        { buyerEmail: searchPattern },
+        { sellerEmail: searchPattern },
+      ];
+    }
+
+    const [total, orderList] = await Promise.all([
+      orders.countDocuments(filter),
+      orders
+        .find(filter, {
+          projection: {
+            _id: 1,
+            productId: 1,
+            productTitle: 1,
+            productImage: 1,
+            buyerEmail: 1,
+            sellerEmail: 1,
+            amount: 1,
+            commission: 1,
+            sellerEarning: 1,
+            status: 1,
+            createdAt: 1,
+          },
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    return res.status(200).json({
+      orders: orderList,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
+  } catch (error) {
+    console.error("Failed to load admin orders:", error);
+    return res.status(500).json({ message: "Failed to load admin orders." });
+  }
+});
+
+app.get("/api/admin/payments", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const rawStatus =
+      typeof req.query.status === "string"
+        ? req.query.status.trim().toLowerCase()
+        : "all";
+    const status = rawStatus || "all";
+    const rawPage =
+      typeof req.query.page === "string"
+        ? Number.parseInt(req.query.page, 10)
+        : Number.NaN;
+    const rawLimit =
+      typeof req.query.limit === "string"
+        ? Number.parseInt(req.query.limit, 10)
+        : Number.NaN;
+    const page =
+      Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+    const limit =
+      Number.isInteger(rawLimit) && rawLimit > 0
+        ? Math.min(rawLimit, MAX_ADMIN_RECORDS_LIMIT)
+        : DEFAULT_ADMIN_RECORDS_LIMIT;
+
+    const filter = {};
+    if (status !== "all") {
+      filter.status = status;
+    }
+    if (search) {
+      const searchPattern = new RegExp(escapeRegex(search), "i");
+      filter.$or = [
+        { buyerEmail: searchPattern },
+        { sellerEmail: searchPattern },
+        { stripeSessionId: searchPattern },
+      ];
+    }
+
+    const [total, paymentList] = await Promise.all([
+      payments.countDocuments(filter),
+      payments
+        .find(filter, {
+          projection: {
+            _id: 1,
+            orderId: 1,
+            productId: 1,
+            buyerEmail: 1,
+            sellerEmail: 1,
+            amount: 1,
+            commission: 1,
+            sellerEarning: 1,
+            status: 1,
+            stripeSessionId: 1,
+            createdAt: 1,
+          },
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    const productIds = [
+      ...new Set(
+        paymentList
+          .map((payment) => payment.productId)
+          .filter((value) => value && ObjectId.isValid(value))
+          .map((value) => String(value)),
+      ),
+    ];
+    const orderIds = [
+      ...new Set(
+        paymentList
+          .map((payment) => payment.orderId)
+          .filter((value) => value && ObjectId.isValid(value))
+          .map((value) => String(value)),
+      ),
+    ];
+
+    const [productDocs, orderDocs] = await Promise.all([
+      productIds.length
+        ? products
+            .find(
+              { _id: { $in: productIds.map((id) => new ObjectId(id)) } },
+              { projection: { title: 1 } },
+            )
+            .toArray()
+        : [],
+      orderIds.length
+        ? orders
+            .find(
+              { _id: { $in: orderIds.map((id) => new ObjectId(id)) } },
+              { projection: { productTitle: 1 } },
+            )
+            .toArray()
+        : [],
+    ]);
+
+    const productTitles = new Map(
+      productDocs.map((product) => [String(product._id), product.title]),
+    );
+    const orderTitles = new Map(
+      orderDocs.map((order) => [String(order._id), order.productTitle]),
+    );
+    const enrichedPayments = paymentList.map((payment) => ({
+      ...payment,
+      productTitle:
+        productTitles.get(String(payment.productId || "")) ||
+        orderTitles.get(String(payment.orderId || "")) ||
+        "",
+    }));
+
+    return res.status(200).json({
+      payments: enrichedPayments,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
+  } catch (error) {
+    console.error("Failed to load admin payments:", error);
+    return res.status(500).json({ message: "Failed to load admin payments." });
   }
 });
 
