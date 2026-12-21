@@ -311,7 +311,7 @@ app.get("/api/products/mine", async (req, res) => {
     }
 
     const sellerProducts = await products
-      .find({ sellerEmail: normalizedEmail })
+      .find({ sellerEmail: normalizedEmail, status: { $ne: "deleted" } })
       .sort({ createdAt: -1 })
       .toArray();
 
@@ -319,6 +319,247 @@ app.get("/api/products/mine", async (req, res) => {
   } catch (error) {
     console.error("Failed to load seller products:", error);
     return res.status(500).json({ message: "Failed to load seller products." });
+  }
+});
+
+app.get("/api/products/mine/:id", async (req, res) => {
+  try {
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const product = await products.findOne({
+      _id: new ObjectId(id),
+      status: { $ne: "deleted" },
+    });
+
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+    const ownerEmail = String(product.sellerEmail || "").trim().toLowerCase();
+
+    if (ownerEmail !== sellerEmail) {
+      return res
+        .status(403)
+        .json({ message: "You can only access your own products." });
+    }
+
+    return res.status(200).json({
+      ...product,
+      downloadFileUrl: product.downloadFileUrl ?? product.downloadUrl ?? "",
+    });
+  } catch (error) {
+    console.error("Failed to load seller product:", error);
+    return res.status(500).json({ message: "Failed to load product." });
+  }
+});
+
+app.patch("/api/products/:id", async (req, res) => {
+  try {
+    const {
+      email,
+      title,
+      description,
+      category,
+      price,
+      thumbnail,
+      image,
+      downloadFileUrl,
+      downloadUrl,
+      tags,
+    } = req.body ?? {};
+
+    const sellerAccount = await requireSellerByEmail(email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const existingProduct = await products.findOne({
+      _id: new ObjectId(id),
+      status: { $ne: "deleted" },
+    });
+
+    if (!existingProduct) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+    const ownerEmail = String(existingProduct.sellerEmail || "")
+      .trim()
+      .toLowerCase();
+
+    if (ownerEmail !== sellerEmail) {
+      return res
+        .status(403)
+        .json({ message: "You can only edit your own products." });
+    }
+
+    const normalizedTitle = typeof title === "string" ? title.trim() : "";
+    const normalizedDescription =
+      typeof description === "string" ? description.trim() : "";
+    const normalizedCategory =
+      typeof category === "string" ? category.trim() : "";
+    const rawImage = typeof image === "string" ? image : thumbnail;
+    const normalizedImage = typeof rawImage === "string" ? rawImage.trim() : "";
+    const rawDownloadUrl =
+      typeof downloadFileUrl === "string" ? downloadFileUrl : downloadUrl;
+    const normalizedDownloadUrl =
+      typeof rawDownloadUrl === "string" ? rawDownloadUrl.trim() : "";
+    const normalizedPrice =
+      typeof price === "number" || typeof price === "string"
+        ? Number(price)
+        : Number.NaN;
+
+    if (
+      !normalizedTitle ||
+      !normalizedDescription ||
+      !normalizedCategory ||
+      !normalizedImage ||
+      !normalizedDownloadUrl
+    ) {
+      return res
+        .status(400)
+        .json({ message: "All required fields must be filled." });
+    }
+
+    if (!PRODUCT_CATEGORIES.includes(normalizedCategory)) {
+      return res.status(400).json({ message: "Invalid product category." });
+    }
+
+    if (!Number.isFinite(normalizedPrice) || normalizedPrice <= 0) {
+      return res
+        .status(400)
+        .json({ message: "Price must be greater than 0." });
+    }
+
+    if (!isValidHttpUrl(normalizedImage)) {
+      return res
+        .status(400)
+        .json({ message: "Thumbnail image must be a valid URL." });
+    }
+
+    if (!isValidHttpUrl(normalizedDownloadUrl)) {
+      return res
+        .status(400)
+        .json({ message: "Download URL must be a valid URL." });
+    }
+
+    const wasApproved = existingProduct.status === "approved";
+    const nextStatus = wasApproved ? "pending" : existingProduct.status;
+
+    const updatedProduct = await products.findOneAndUpdate(
+      { _id: existingProduct._id },
+      {
+        $set: {
+          title: normalizedTitle,
+          description: normalizedDescription,
+          category: normalizedCategory,
+          price: normalizedPrice,
+          image: normalizedImage,
+          downloadUrl: normalizedDownloadUrl,
+          downloadFileUrl: normalizedDownloadUrl,
+          tags: normalizeTags(tags),
+          status: nextStatus,
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    return res.status(200).json({
+      ...updatedProduct,
+      downloadFileUrl:
+        updatedProduct?.downloadFileUrl ?? updatedProduct?.downloadUrl ?? "",
+      sentBackToPending: wasApproved,
+    });
+  } catch (error) {
+    console.error("Failed to update product:", error);
+    return res.status(500).json({ message: "Failed to update product." });
+  }
+});
+
+app.delete("/api/products/:id", async (req, res) => {
+  try {
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const existingProduct = await products.findOne({
+      _id: new ObjectId(id),
+      status: { $ne: "deleted" },
+    });
+
+    if (!existingProduct) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+    const ownerEmail = String(existingProduct.sellerEmail || "")
+      .trim()
+      .toLowerCase();
+
+    if (ownerEmail !== sellerEmail) {
+      return res
+        .status(403)
+        .json({ message: "You can only delete your own products." });
+    }
+
+    const paidOrdersCount = await orders.countDocuments({
+      productId: String(existingProduct._id),
+      status: "paid",
+    });
+
+    if (paidOrdersCount > 0) {
+      await products.updateOne(
+        { _id: existingProduct._id },
+        {
+          $set: {
+            status: "deleted",
+            deletedAt: new Date(),
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      return res.status(200).json({
+        deleted: true,
+        mode: "soft",
+        id: String(existingProduct._id),
+        message:
+          "Product has paid orders, so it was archived to preserve buyer order history and downloads.",
+      });
+    }
+
+    await products.deleteOne({ _id: existingProduct._id });
+
+    return res.status(200).json({
+      deleted: true,
+      mode: "hard",
+      id: String(existingProduct._id),
+      message: "Product deleted permanently.",
+    });
+  } catch (error) {
+    console.error("Failed to delete product:", error);
+    return res.status(500).json({ message: "Failed to delete product." });
   }
 });
 
@@ -489,7 +730,7 @@ app.get("/api/admin/products", async (req, res) => {
       });
     }
 
-    const filter = status === "all" ? {} : { status };
+    const filter = status === "all" ? { status: { $ne: "deleted" } } : { status };
     const adminProducts = await products
       .find(filter, { projection: { downloadFileUrl: 0, downloadUrl: 0 } })
       .sort({ createdAt: -1, _id: -1 })
@@ -2468,7 +2709,7 @@ app.get("/api/dashboard/seller", async (req, res) => {
     const [productDashboard, salesDashboard] = await Promise.all([
       products
         .aggregate([
-          { $match: { sellerEmail } },
+          { $match: { sellerEmail, status: { $ne: "deleted" } } },
           {
             $facet: {
               summary: [
