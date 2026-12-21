@@ -61,6 +61,7 @@ await Promise.all([
   products.createIndex({ totalSales: -1 }),
   orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
   orders.createIndex({ buyerEmail: 1, productId: 1 }),
+  orders.createIndex({ sellerEmail: 1, status: 1, createdAt: -1 }),
   payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
 ]);
 
@@ -796,6 +797,128 @@ app.get("/api/orders/mine", async (req, res) => {
   } catch (error) {
     console.error("Failed to load buyer orders:", error);
     return res.status(500).json({ message: "Failed to load orders." });
+  }
+});
+
+async function requireSellerByEmail(rawEmail) {
+  const normalizedEmail =
+    typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+  if (!normalizedEmail) {
+    return null;
+  }
+
+  const account = await users.findOne({ email: normalizedEmail });
+
+  if (!account || String(account.role || "").trim().toLowerCase() !== "seller") {
+    return null;
+  }
+
+  return account;
+}
+
+app.get("/api/seller/sales", async (req, res) => {
+  try {
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+    const sales = await orders
+      .find({ sellerEmail, status: "paid" })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    return res.status(200).json(sales);
+  } catch (error) {
+    console.error("Failed to load seller sales:", error);
+    return res.status(500).json({ message: "Failed to load seller sales." });
+  }
+});
+
+app.get("/api/seller/earnings", async (req, res) => {
+  try {
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+    const [aggResult] = await orders
+      .aggregate([
+        { $match: { sellerEmail, status: "paid" } },
+        {
+          $facet: {
+            summary: [
+              {
+                $group: {
+                  _id: null,
+                  totalSalesCount: { $sum: 1 },
+                  grossAmount: { $sum: { $ifNull: ["$amount", 0] } },
+                  totalCommission: { $sum: { $ifNull: ["$commission", 0] } },
+                  totalSellerEarning: {
+                    $sum: { $ifNull: ["$sellerEarning", 0] },
+                  },
+                },
+              },
+              {
+                $project: {
+                  _id: 0,
+                  totalSalesCount: 1,
+                  grossAmount: { $round: ["$grossAmount", 2] },
+                  totalCommission: { $round: ["$totalCommission", 2] },
+                  totalSellerEarning: { $round: ["$totalSellerEarning", 2] },
+                },
+              },
+            ],
+            bestSeller: [
+              {
+                $group: {
+                  _id: "$productId",
+                  productTitle: { $first: "$productTitle" },
+                  productImage: { $first: "$productImage" },
+                  salesCount: { $sum: 1 },
+                  grossAmount: { $sum: { $ifNull: ["$amount", 0] } },
+                  totalEarning: {
+                    $sum: { $ifNull: ["$sellerEarning", 0] },
+                  },
+                },
+              },
+              { $sort: { salesCount: -1, totalEarning: -1, productTitle: 1 } },
+              { $limit: 1 },
+              {
+                $project: {
+                  _id: 0,
+                  productId: "$_id",
+                  productTitle: 1,
+                  productImage: 1,
+                  salesCount: 1,
+                  grossAmount: { $round: ["$grossAmount", 2] },
+                  totalEarning: { $round: ["$totalEarning", 2] },
+                },
+              },
+            ],
+          },
+        },
+      ])
+      .toArray();
+
+    const summary = aggResult?.summary?.[0] ?? {
+      totalSalesCount: 0,
+      grossAmount: 0,
+      totalCommission: 0,
+      totalSellerEarning: 0,
+    };
+    const bestSellingProduct = aggResult?.bestSeller?.[0] ?? null;
+
+    return res.status(200).json({
+      ...summary,
+      bestSellingProduct,
+    });
+  } catch (error) {
+    console.error("Failed to load seller earnings:", error);
+    return res.status(500).json({ message: "Failed to load seller earnings." });
   }
 });
 
