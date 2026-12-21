@@ -32,6 +32,7 @@ const users = database.collection("user");
 const products = database.collection("products");
 const orders = database.collection("orders");
 const payments = database.collection("payments");
+const reviews = database.collection("reviews");
 
 const PRODUCT_CATEGORIES = [
   "UI Kits",
@@ -63,6 +64,8 @@ await Promise.all([
   orders.createIndex({ buyerEmail: 1, productId: 1 }),
   orders.createIndex({ sellerEmail: 1, status: 1, createdAt: -1 }),
   payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+  reviews.createIndex({ productId: 1, createdAt: -1 }),
+  reviews.createIndex({ buyerEmail: 1, productId: 1 }, { unique: true }),
 ]);
 
 function escapeRegex(value) {
@@ -111,7 +114,7 @@ app.get("/api/home", async (req, res) => {
       trending,
       topSellers,
       statsAgg,
-      reviewCollections,
+      homeReviews,
     ] = await Promise.all([
       products
         .aggregate([
@@ -179,18 +182,12 @@ app.get("/api/home", async (req, res) => {
           },
         ])
         .toArray(),
-      database.listCollections({ name: "reviews" }).toArray(),
+      reviews
+        .find({}, { projection: { buyerEmail: 0 } })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(6)
+        .toArray(),
     ]);
-
-    const reviews =
-      reviewCollections.length > 0
-        ? await database
-            .collection("reviews")
-            .find({})
-            .sort({ createdAt: -1, _id: -1 })
-            .limit(6)
-            .toArray()
-        : [];
 
     const stats = statsAgg[0] ?? {
       totalProducts: 0,
@@ -204,7 +201,7 @@ app.get("/api/home", async (req, res) => {
       trending,
       topSellers,
       stats,
-      reviews,
+      reviews: homeReviews,
     });
   } catch (error) {
     console.error("Failed to load homepage data:", error);
@@ -797,6 +794,207 @@ app.get("/api/orders/mine", async (req, res) => {
   } catch (error) {
     console.error("Failed to load buyer orders:", error);
     return res.status(500).json({ message: "Failed to load orders." });
+  }
+});
+
+app.post("/api/reviews", async (req, res) => {
+  try {
+    const { email, productId, rating, comment } = req.body ?? {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const normalizedProductId =
+      typeof productId === "string" ? productId.trim() : "";
+    const numericRating =
+      typeof rating === "number" || typeof rating === "string"
+        ? Number(rating)
+        : Number.NaN;
+    const normalizedComment =
+      typeof comment === "string" ? comment.trim() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    if (!ObjectId.isValid(normalizedProductId)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    if (
+      !Number.isInteger(numericRating) ||
+      numericRating < 1 ||
+      numericRating > 5
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Rating must be a whole number between 1 and 5." });
+    }
+
+    if (!normalizedComment) {
+      return res.status(400).json({ message: "Comment is required." });
+    }
+
+    const buyer = await users.findOne({ email: normalizedEmail });
+    if (
+      !buyer ||
+      String(buyer.role || "").trim().toLowerCase() !== "buyer"
+    ) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can leave reviews." });
+    }
+
+    const product = await products.findOne({
+      _id: new ObjectId(normalizedProductId),
+      status: "approved",
+    });
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const paidOrder = await orders.findOne({
+      buyerEmail: normalizedEmail,
+      productId: normalizedProductId,
+      status: "paid",
+    });
+    if (!paidOrder) {
+      return res.status(403).json({
+        message: "Only buyers who purchased this product can leave a review.",
+      });
+    }
+
+    const existingReview = await reviews.findOne({
+      buyerEmail: normalizedEmail,
+      productId: normalizedProductId,
+    });
+    if (existingReview) {
+      return res
+        .status(409)
+        .json({ message: "You have already reviewed this product." });
+    }
+
+    const now = new Date();
+    const reviewDoc = {
+      productId: normalizedProductId,
+      productTitle: product.title || "Untitled product",
+      buyerName: buyer.name || "Verified Buyer",
+      buyerEmail: normalizedEmail,
+      rating: numericRating,
+      comment: normalizedComment,
+      createdAt: now,
+    };
+
+    let insertedId;
+    try {
+      const insertResult = await reviews.insertOne(reviewDoc);
+      insertedId = insertResult.insertedId;
+    } catch (insertError) {
+      if (insertError?.code === 11000) {
+        return res
+          .status(409)
+          .json({ message: "You have already reviewed this product." });
+      }
+      throw insertError;
+    }
+
+    const [ratingAgg] = await reviews
+      .aggregate([
+        { $match: { productId: normalizedProductId } },
+        {
+          $group: {
+            _id: "$productId",
+            averageRating: { $avg: "$rating" },
+            reviewCount: { $sum: 1 },
+          },
+        },
+      ])
+      .toArray();
+
+    const averageRating = Number((ratingAgg?.averageRating ?? 0).toFixed(2));
+    const reviewCount = ratingAgg?.reviewCount ?? 0;
+
+    await products.updateOne(
+      { _id: product._id },
+      {
+        $set: {
+          rating: averageRating,
+          reviewCount,
+          updatedAt: new Date(),
+        },
+      },
+    );
+
+    return res.status(201).json({
+      ...reviewDoc,
+      _id: insertedId,
+      productRating: averageRating,
+      productReviewCount: reviewCount,
+    });
+  } catch (error) {
+    console.error("Failed to save review:", error);
+    return res.status(500).json({ message: "Failed to save review." });
+  }
+});
+
+app.get("/api/reviews/product/:productId", async (req, res) => {
+  try {
+    const productId =
+      typeof req.params.productId === "string"
+        ? req.params.productId.trim()
+        : "";
+
+    if (!ObjectId.isValid(productId)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const product = await products.findOne(
+      { _id: new ObjectId(productId) },
+      { projection: { _id: 1 } },
+    );
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const productReviews = await reviews
+      .find({ productId }, { projection: { buyerEmail: 0 } })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    return res.status(200).json(productReviews);
+  } catch (error) {
+    console.error("Failed to load product reviews:", error);
+    return res.status(500).json({ message: "Failed to load product reviews." });
+  }
+});
+
+app.get("/api/reviews/mine", async (req, res) => {
+  try {
+    const rawEmail = req.query.email;
+    const normalizedEmail =
+      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    const buyer = await users.findOne({ email: normalizedEmail });
+    if (
+      !buyer ||
+      String(buyer.role || "").trim().toLowerCase() !== "buyer"
+    ) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can view their reviews." });
+    }
+
+    const buyerReviews = await reviews
+      .find({ buyerEmail: normalizedEmail })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    return res.status(200).json(buyerReviews);
+  } catch (error) {
+    console.error("Failed to load buyer reviews:", error);
+    return res.status(500).json({ message: "Failed to load your reviews." });
   }
 });
 
