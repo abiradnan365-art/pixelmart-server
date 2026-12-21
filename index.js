@@ -1001,6 +1001,151 @@ app.get("/api/reviews/mine", async (req, res) => {
   }
 });
 
+app.get("/api/wishlist/mine", async (req, res) => {
+  try {
+    const rawEmail = req.query.email;
+    const normalizedEmail =
+      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    const buyer = await users.findOne({ email: normalizedEmail });
+    if (
+      !buyer ||
+      String(buyer.role || "").trim().toLowerCase() !== "buyer"
+    ) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can view a wishlist." });
+    }
+
+    const wishlistIds = Array.isArray(buyer.wishlist)
+      ? buyer.wishlist
+          .map((id) => String(id))
+          .filter((id) => ObjectId.isValid(id))
+      : [];
+    const uniqueIds = [...new Set(wishlistIds)];
+
+    if (uniqueIds.length === 0) {
+      return res.status(200).json([]);
+    }
+
+    const wishlistProducts = await products
+      .find(
+        {
+          _id: { $in: uniqueIds.map((id) => new ObjectId(id)) },
+          status: "approved",
+        },
+        {
+          projection: {
+            _id: 1,
+            title: 1,
+            category: 1,
+            price: 1,
+            image: 1,
+            rating: 1,
+            totalSales: 1,
+            sellerName: 1,
+          },
+        },
+      )
+      .toArray();
+
+    const productMap = new Map(
+      wishlistProducts.map((product) => [String(product._id), product]),
+    );
+
+    return res
+      .status(200)
+      .json(uniqueIds.map((id) => productMap.get(id)).filter(Boolean));
+  } catch (error) {
+    console.error("Failed to load wishlist:", error);
+    return res.status(500).json({ message: "Failed to load wishlist." });
+  }
+});
+
+app.post("/api/wishlist/toggle", async (req, res) => {
+  try {
+    const { email, productId } = req.body ?? {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const normalizedProductId =
+      typeof productId === "string" ? productId.trim() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    if (!normalizedProductId) {
+      return res.status(400).json({ message: "Product id is required." });
+    }
+
+    const buyer = await users.findOne({ email: normalizedEmail });
+    if (
+      !buyer ||
+      String(buyer.role || "").trim().toLowerCase() !== "buyer"
+    ) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can use the wishlist." });
+    }
+
+    if (!ObjectId.isValid(normalizedProductId)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const productObjectId = new ObjectId(normalizedProductId);
+    const canonicalProductId = productObjectId.toHexString();
+
+    const product = await products.findOne({
+      _id: productObjectId,
+      status: "approved",
+    });
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const currentWishlist = Array.isArray(buyer.wishlist)
+      ? buyer.wishlist.map((id) => String(id))
+      : [];
+    const isWishlisted = currentWishlist.includes(canonicalProductId);
+
+    if (isWishlisted) {
+      await users.updateOne(
+        { _id: buyer._id },
+        {
+          $pull: {
+            wishlist: { $in: [canonicalProductId, productObjectId] },
+          },
+        },
+      );
+    } else {
+      await users.updateOne(
+        { _id: buyer._id },
+        { $push: { wishlist: canonicalProductId } },
+      );
+    }
+
+    const updatedBuyer = await users.findOne(
+      { _id: buyer._id },
+      { projection: { wishlist: 1 } },
+    );
+    const wishlist = Array.isArray(updatedBuyer?.wishlist)
+      ? updatedBuyer.wishlist.map((id) => String(id))
+      : [];
+
+    return res.status(200).json({
+      wishlisted: !isWishlisted,
+      wishlist,
+    });
+  } catch (error) {
+    console.error("Failed to update wishlist:", error);
+    return res.status(500).json({ message: "Failed to update wishlist." });
+  }
+});
+
 app.post("/api/seller-applications", async (req, res) => {
   try {
     const { email, shopName, description, portfolioUrl } = req.body ?? {};
