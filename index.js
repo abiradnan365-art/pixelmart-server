@@ -2,9 +2,14 @@ import express from "express";
 import cors from "cors";
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
+import Stripe from "stripe";
 
 const app = express(); 
 const port = process.env.PORT || 5000;
+const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
+const stripe = process.env.STRIPE_SECRET_KEY
+  ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
 
 app.use(express.json());
 app.use(cors());
@@ -25,6 +30,8 @@ const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("pixelmartdb");
 const users = database.collection("user");
 const products = database.collection("products");
+const orders = database.collection("orders");
+const payments = database.collection("payments");
 
 const PRODUCT_CATEGORIES = [
   "UI Kits",
@@ -52,6 +59,9 @@ await Promise.all([
   products.createIndex({ status: 1 }),
   products.createIndex({ createdAt: -1 }),
   products.createIndex({ totalSales: -1 }),
+  orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+  orders.createIndex({ buyerEmail: 1, productId: 1 }),
+  payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
 ]);
 
 function escapeRegex(value) {
@@ -514,6 +524,278 @@ app.patch("/api/admin/products/:id/status", async (req, res) => {
   } catch (error) {
     console.error("Failed to update product status:", error);
     return res.status(500).json({ message: "Failed to update product status." });
+  }
+});
+
+app.post("/api/checkout", async (req, res) => {
+  try {
+    if (!stripe) {
+      return res.status(500).json({ message: "Stripe is not configured on the server." });
+    }
+
+    const { email, productId } = req.body ?? {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const normalizedProductId =
+      typeof productId === "string" ? productId.trim() : "";
+
+    if (!normalizedEmail) {
+      return res.status(403).json({ message: "Only buyer accounts can purchase products." });
+    }
+
+    const buyer = await users.findOne({ email: normalizedEmail });
+    if (!buyer || String(buyer.role || "").trim().toLowerCase() !== "buyer") {
+      return res.status(403).json({ message: "Only buyer accounts can purchase products." });
+    }
+
+    if (!ObjectId.isValid(normalizedProductId)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const product = await products.findOne({
+      _id: new ObjectId(normalizedProductId),
+      status: "approved",
+    });
+
+    if (!product) {
+      return res.status(404).json({ message: "Product not found or not approved." });
+    }
+
+    const existingOrder = await orders.findOne({
+      buyerEmail: normalizedEmail,
+      productId: String(product._id),
+      status: "paid",
+    });
+
+    if (existingOrder) {
+      return res.status(409).json({ message: "You already own this product." });
+    }
+
+    const unitAmount = Math.round(Number(product.price) * 100);
+    if (!Number.isFinite(unitAmount) || unitAmount <= 0) {
+      return res.status(400).json({ message: "Invalid product price." });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      customer_email: normalizedEmail,
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            unit_amount: unitAmount,
+            product_data: {
+              name: product.title || "PixelMart Digital Asset",
+              ...(isValidHttpUrl(product.image) ? { images: [product.image] } : {}),
+            },
+          },
+          quantity: 1,
+        },
+      ],
+      metadata: {
+        productId: String(product._id),
+        buyerEmail: normalizedEmail,
+        sellerEmail: String(product.sellerEmail || "").trim().toLowerCase(),
+      },
+      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/products/${encodeURIComponent(String(product._id))}?canceled=1`,
+    });
+
+    return res.status(200).json({ url: session.url });
+  } catch (error) {
+    console.error("Failed to create checkout session:", error);
+    return res.status(500).json({ message: "Failed to initiate Stripe checkout." });
+  }
+});
+
+app.post("/api/checkout/verify", async (req, res) => {
+  try {
+    if (!stripe) {
+      return res.status(500).json({ message: "Stripe is not configured on the server." });
+    }
+
+    const rawSessionId = req.body?.sessionId;
+    const sessionId =
+      typeof rawSessionId === "string" ? rawSessionId.trim() : "";
+
+    if (!sessionId) {
+      return res.status(400).json({ message: "Checkout session ID is required." });
+    }
+
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+    if (session.payment_status !== "paid") {
+      return res.status(400).json({
+        message: "Payment has not been completed.",
+        paymentStatus: session.payment_status,
+      });
+    }
+
+    const existingOrder = await orders.findOne({ stripeSessionId: session.id });
+    if (existingOrder) {
+      const existingProduct = ObjectId.isValid(existingOrder.productId)
+        ? await products.findOne({ _id: new ObjectId(existingOrder.productId) })
+        : null;
+      const downloadFileUrl =
+        existingProduct?.downloadFileUrl ?? existingProduct?.downloadUrl ?? "";
+      return res.status(200).json({
+        ...existingOrder,
+        downloadFileUrl,
+      });
+    }
+
+    const productId = String(session.metadata?.productId || "").trim();
+    const buyerEmail = String(
+      session.metadata?.buyerEmail || session.customer_email || "",
+    )
+      .trim()
+      .toLowerCase();
+    const sellerEmailMeta = String(session.metadata?.sellerEmail || "")
+      .trim()
+      .toLowerCase();
+
+    if (!ObjectId.isValid(productId)) {
+      return res.status(404).json({ message: "Purchased product not found." });
+    }
+
+    const product = await products.findOne({ _id: new ObjectId(productId) });
+    if (!product) {
+      return res.status(404).json({ message: "Purchased product not found." });
+    }
+
+    const buyer = buyerEmail
+      ? await users.findOne({ email: buyerEmail })
+      : null;
+
+    const amount = Number(
+      (
+        (session.amount_total ?? Math.round(Number(product.price) * 100)) / 100
+      ).toFixed(2),
+    );
+    const commission = Number((amount * 0.1).toFixed(2));
+    const sellerEarning = Number((amount - commission).toFixed(2));
+    const downloadFileUrl =
+      product.downloadFileUrl ?? product.downloadUrl ?? "";
+    const now = new Date();
+
+    const orderDoc = {
+      productId: String(product._id),
+      productTitle: product.title || "Untitled product",
+      productImage: product.image || "",
+      category: product.category || "",
+      buyerId: buyer ? String(buyer._id) : "",
+      buyerName: buyer?.name || "",
+      buyerEmail,
+      sellerId: product.sellerId || "",
+      sellerName: product.sellerName || "",
+      sellerEmail:
+        sellerEmailMeta ||
+        String(product.sellerEmail || "").trim().toLowerCase(),
+      amount,
+      commission,
+      sellerEarning,
+      currency: "usd",
+      stripeSessionId: session.id,
+      status: "paid",
+      createdAt: now,
+    };
+
+    let insertedOrderId;
+    try {
+      const insertResult = await orders.insertOne(orderDoc);
+      insertedOrderId = insertResult.insertedId;
+    } catch (insertError) {
+      if (insertError?.code === 11000) {
+        const racedOrder = await orders.findOne({ stripeSessionId: session.id });
+        if (racedOrder) {
+          return res.status(200).json({
+            ...racedOrder,
+            downloadFileUrl,
+          });
+        }
+      }
+      throw insertError;
+    }
+
+    await Promise.all([
+      payments
+        .insertOne({
+          orderId: String(insertedOrderId),
+          productId: String(product._id),
+          buyerEmail,
+          sellerEmail: orderDoc.sellerEmail,
+          amount,
+          commission,
+          sellerEarning,
+          currency: "usd",
+          stripeSessionId: session.id,
+          status: "paid",
+          createdAt: now,
+        })
+        .catch((err) => {
+          if (err?.code !== 11000) throw err;
+        }),
+      products.updateOne({ _id: product._id }, { $inc: { totalSales: 1 } }),
+    ]);
+
+    return res.status(200).json({
+      ...orderDoc,
+      _id: insertedOrderId,
+      downloadFileUrl,
+    });
+  } catch (error) {
+    console.error("Failed to verify checkout session:", error);
+    return res.status(500).json({ message: "Failed to verify payment session." });
+  }
+});
+
+app.get("/api/orders/mine", async (req, res) => {
+  try {
+    const rawEmail = req.query.email;
+    const normalizedEmail =
+      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    const buyerOrders = await orders
+      .find({ buyerEmail: normalizedEmail, status: "paid" })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    const productIds = buyerOrders
+      .map((order) => order.productId)
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id));
+
+    const productDocs =
+      productIds.length > 0
+        ? await products.find({ _id: { $in: productIds } }).toArray()
+        : [];
+
+    const productMap = new Map(
+      productDocs.map((doc) => [String(doc._id), doc]),
+    );
+
+    const enrichedOrders = buyerOrders.map((order) => {
+      const matchedProduct = productMap.get(String(order.productId));
+      return {
+        ...order,
+        productTitle:
+          order.productTitle || matchedProduct?.title || "Untitled product",
+        productImage: order.productImage || matchedProduct?.image || "",
+        downloadFileUrl:
+          matchedProduct?.downloadFileUrl ??
+          matchedProduct?.downloadUrl ??
+          "",
+      };
+    });
+
+    return res.status(200).json(enrichedOrders);
+  } catch (error) {
+    console.error("Failed to load buyer orders:", error);
+    return res.status(500).json({ message: "Failed to load orders." });
   }
 });
 
