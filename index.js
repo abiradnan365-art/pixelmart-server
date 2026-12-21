@@ -45,6 +45,9 @@ const PRODUCT_CATEGORIES = [
 
 const ADMIN_PRODUCT_STATUS_FILTERS = ["pending", "approved", "rejected", "all"];
 const ADMIN_PRODUCT_MUTATION_STATUSES = ["approved", "rejected"];
+const ADMIN_USER_ROLE_FILTERS = ["buyer", "seller", "admin", "all"];
+const ADMIN_USER_MUTATION_ROLES = ["buyer", "seller"];
+const ADMIN_REVIEW_RATING_FILTERS = ["1", "2", "3", "4", "5", "all"];
 
 const PRODUCT_SORTS = {
   newest: { createdAt: -1, _id: -1 },
@@ -72,8 +75,12 @@ await Promise.all([
   payments.createIndex({ status: 1, createdAt: -1 }),
   payments.createIndex({ buyerEmail: 1, createdAt: -1 }),
   payments.createIndex({ sellerEmail: 1, createdAt: -1 }),
+  users.createIndex({ createdAt: -1 }),
+  users.createIndex({ role: 1, createdAt: -1 }),
   reviews.createIndex({ productId: 1, createdAt: -1 }),
   reviews.createIndex({ buyerEmail: 1, productId: 1 }, { unique: true }),
+  reviews.createIndex({ createdAt: -1 }),
+  reviews.createIndex({ rating: 1, createdAt: -1 }),
   sellerApplications.createIndex({ applicantEmail: 1, status: 1 }),
   sellerApplications.createIndex({ status: 1, createdAt: -1 }),
 ]);
@@ -909,6 +916,466 @@ app.get("/api/admin/payments", async (req, res) => {
   } catch (error) {
     console.error("Failed to load admin payments:", error);
     return res.status(500).json({ message: "Failed to load admin payments." });
+  }
+});
+
+function normalizeAdminUserRole(rawRole) {
+  const normalizedRole =
+    typeof rawRole === "string" ? rawRole.trim().toLowerCase() : "";
+  return normalizedRole || "buyer";
+}
+
+function serializeAdminUser(user) {
+  return {
+    id: String(user._id),
+    name: typeof user.name === "string" ? user.name : "",
+    email: typeof user.email === "string" ? user.email : "",
+    image: typeof user.image === "string" ? user.image : "",
+    role: normalizeAdminUserRole(user.role),
+    createdAt: user.createdAt ?? null,
+  };
+}
+
+function serializeAdminReview(review) {
+  const numericRating = Number(review.rating);
+  return {
+    _id: String(review._id),
+    productId:
+      review.productId !== null && review.productId !== undefined
+        ? String(review.productId)
+        : "",
+    productTitle:
+      typeof review.productTitle === "string" ? review.productTitle : "",
+    buyerName: typeof review.buyerName === "string" ? review.buyerName : "",
+    buyerEmail: typeof review.buyerEmail === "string" ? review.buyerEmail : "",
+    rating: Number.isFinite(numericRating) ? numericRating : 0,
+    comment: typeof review.comment === "string" ? review.comment : "",
+    createdAt: review.createdAt ?? null,
+  };
+}
+
+function parseAdminPagination(query) {
+  const rawPage =
+    typeof query.page === "string"
+      ? Number.parseInt(query.page, 10)
+      : Number.NaN;
+  const rawLimit =
+    typeof query.limit === "string"
+      ? Number.parseInt(query.limit, 10)
+      : Number.NaN;
+  const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+  const limit =
+    Number.isInteger(rawLimit) && rawLimit > 0
+      ? Math.min(rawLimit, MAX_ADMIN_RECORDS_LIMIT)
+      : DEFAULT_ADMIN_RECORDS_LIMIT;
+
+  return { page, limit };
+}
+
+function buildAdminUserRoleCondition(role) {
+  if (role === "buyer") {
+    return {
+      $or: [
+        { role: { $exists: false } },
+        { role: null },
+        { role: "" },
+        { role: /^\s*$/ },
+        { role: /^\s*buyer\s*$/i },
+      ],
+    };
+  }
+
+  return { role: new RegExp(`^\\s*${escapeRegex(role)}\\s*$`, "i") };
+}
+
+async function deleteUserAuthRecords(userId) {
+  const existingCollections = await database
+    .listCollections({}, { nameOnly: true })
+    .toArray();
+  const existingNames = new Set(
+    existingCollections.map((collection) => collection.name),
+  );
+  const collectionNames = ["session", "account"].filter((name) =>
+    existingNames.has(name),
+  );
+
+  if (collectionNames.length === 0) return;
+
+  const userIdVariants = [userId, String(userId)];
+  if (typeof userId === "string" && ObjectId.isValid(userId)) {
+    userIdVariants.push(new ObjectId(userId));
+  }
+
+  await Promise.all(
+    collectionNames.map((name) =>
+      database.collection(name).deleteMany({
+        userId: { $in: userIdVariants },
+      }),
+    ),
+  );
+}
+
+app.get("/api/admin/users", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const rawRole =
+      typeof req.query.role === "string"
+        ? req.query.role.trim().toLowerCase()
+        : "all";
+    const role = rawRole || "all";
+
+    if (!ADMIN_USER_ROLE_FILTERS.includes(role)) {
+      return res.status(400).json({
+        message: "Role must be one of: buyer, seller, admin, all.",
+      });
+    }
+
+    const { page, limit } = parseAdminPagination(req.query);
+    const conditions = [];
+
+    if (role !== "all") {
+      conditions.push(buildAdminUserRoleCondition(role));
+    }
+
+    if (search) {
+      const searchPattern = new RegExp(escapeRegex(search), "i");
+      conditions.push({
+        $or: [{ name: searchPattern }, { email: searchPattern }],
+      });
+    }
+
+    const filter =
+      conditions.length === 0
+        ? {}
+        : conditions.length === 1
+          ? conditions[0]
+          : { $and: conditions };
+
+    const [total, userList] = await Promise.all([
+      users.countDocuments(filter),
+      users
+        .find(filter, {
+          projection: {
+            _id: 1,
+            name: 1,
+            email: 1,
+            image: 1,
+            role: 1,
+            createdAt: 1,
+          },
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    return res.status(200).json({
+      users: userList.map(serializeAdminUser),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
+  } catch (error) {
+    console.error("Failed to load admin users:", error);
+    return res.status(500).json({ message: "Failed to load admin users." });
+  }
+});
+
+app.patch("/api/admin/users/:id/role", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.body?.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    const nextRole =
+      typeof req.body?.role === "string"
+        ? req.body.role.trim().toLowerCase()
+        : "";
+
+    if (!ADMIN_USER_MUTATION_ROLES.includes(nextRole)) {
+      return res
+        .status(400)
+        .json({ message: "Role must be either buyer or seller." });
+    }
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    const targetUser = await users.findOne({ _id: new ObjectId(id) });
+    if (!targetUser) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    const adminEmail = String(adminAccount.email || "").trim().toLowerCase();
+    const targetEmail = String(targetUser.email || "").trim().toLowerCase();
+    const isSelf =
+      String(targetUser._id) === String(adminAccount._id) ||
+      (adminEmail && targetEmail === adminEmail);
+
+    if (isSelf) {
+      return res
+        .status(403)
+        .json({ message: "You cannot change your own role." });
+    }
+
+    if (normalizeAdminUserRole(targetUser.role) === "admin") {
+      return res
+        .status(403)
+        .json({ message: "Admin roles cannot be changed." });
+    }
+
+    const updatedUser = await users.findOneAndUpdate(
+      { _id: targetUser._id },
+      { $set: { role: nextRole, updatedAt: new Date() } },
+      {
+        returnDocument: "after",
+        projection: {
+          _id: 1,
+          name: 1,
+          email: 1,
+          image: 1,
+          role: 1,
+          createdAt: 1,
+        },
+      },
+    );
+
+    return res
+      .status(200)
+      .json(serializeAdminUser(updatedUser ?? { ...targetUser, role: nextRole }));
+  } catch (error) {
+    console.error("Failed to update admin user role:", error);
+    return res.status(500).json({ message: "Failed to update user role." });
+  }
+});
+
+app.delete("/api/admin/users/:id", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    const targetUser = await users.findOne(
+      { _id: new ObjectId(id) },
+      { projection: { _id: 1, name: 1, email: 1, role: 1 } },
+    );
+    if (!targetUser) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    const adminEmail = String(adminAccount.email || "").trim().toLowerCase();
+    const targetEmail = String(targetUser.email || "").trim().toLowerCase();
+    const isSelf =
+      String(targetUser._id) === String(adminAccount._id) ||
+      (adminEmail && targetEmail === adminEmail);
+
+    if (isSelf) {
+      return res
+        .status(403)
+        .json({ message: "You cannot delete your own account." });
+    }
+
+    const targetRole = normalizeAdminUserRole(targetUser.role);
+    if (targetRole === "admin") {
+      return res
+        .status(403)
+        .json({ message: "Admin accounts cannot be deleted." });
+    }
+
+    if (targetRole !== "buyer" && targetRole !== "seller") {
+      return res.status(403).json({
+        message: "Only buyer and seller accounts can be deleted.",
+      });
+    }
+
+    await deleteUserAuthRecords(targetUser._id);
+    const deleteResult = await users.deleteOne({ _id: targetUser._id });
+
+    if (!deleteResult.deletedCount) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    return res.status(200).json({
+      message: "User deleted successfully.",
+      id: String(targetUser._id),
+    });
+  } catch (error) {
+    console.error("Failed to delete admin user:", error);
+    return res.status(500).json({ message: "Failed to delete user." });
+  }
+});
+
+app.get("/api/admin/reviews", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const rawRating =
+      typeof req.query.rating === "string"
+        ? req.query.rating.trim().toLowerCase()
+        : "all";
+    const rating = rawRating || "all";
+
+    if (!ADMIN_REVIEW_RATING_FILTERS.includes(rating)) {
+      return res.status(400).json({
+        message: "Rating must be one of: 1, 2, 3, 4, 5, all.",
+      });
+    }
+
+    const { page, limit } = parseAdminPagination(req.query);
+    const conditions = [];
+
+    if (rating !== "all") {
+      conditions.push({ rating: Number(rating) });
+    }
+
+    if (search) {
+      const searchPattern = new RegExp(escapeRegex(search), "i");
+      conditions.push({
+        $or: [
+          { productTitle: searchPattern },
+          { buyerName: searchPattern },
+          { buyerEmail: searchPattern },
+          { comment: searchPattern },
+        ],
+      });
+    }
+
+    const filter =
+      conditions.length === 0
+        ? {}
+        : conditions.length === 1
+          ? conditions[0]
+          : { $and: conditions };
+
+    const [total, reviewList] = await Promise.all([
+      reviews.countDocuments(filter),
+      reviews
+        .find(filter, {
+          projection: {
+            _id: 1,
+            productId: 1,
+            productTitle: 1,
+            buyerName: 1,
+            buyerEmail: 1,
+            rating: 1,
+            comment: 1,
+            createdAt: 1,
+          },
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    return res.status(200).json({
+      reviews: reviewList.map(serializeAdminReview),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
+  } catch (error) {
+    console.error("Failed to load admin reviews:", error);
+    return res.status(500).json({ message: "Failed to load admin reviews." });
+  }
+});
+
+app.delete("/api/admin/reviews/:id", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const review = await reviews.findOne({ _id: new ObjectId(id) });
+    if (!review) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const deleteResult = await reviews.deleteOne({ _id: review._id });
+    if (!deleteResult.deletedCount) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const productId =
+      review.productId !== null && review.productId !== undefined
+        ? String(review.productId)
+        : "";
+    let productRating = 0;
+    let productReviewCount = 0;
+
+    if (productId && ObjectId.isValid(productId)) {
+      const productObjectId = new ObjectId(productId);
+      const [ratingAgg] = await reviews
+        .aggregate([
+          {
+            $match: {
+              productId: { $in: [productId, productObjectId] },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              averageRating: { $avg: "$rating" },
+              reviewCount: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray();
+
+      productRating = Number((ratingAgg?.averageRating ?? 0).toFixed(2));
+      productReviewCount = ratingAgg?.reviewCount ?? 0;
+
+      await products.updateOne(
+        { _id: productObjectId },
+        {
+          $set: {
+            rating: productRating,
+            reviewCount: productReviewCount,
+            updatedAt: new Date(),
+          },
+        },
+      );
+    }
+
+    return res.status(200).json({
+      message: "Review deleted successfully.",
+      id: String(review._id),
+      productId,
+      productRating,
+      productReviewCount,
+    });
+  } catch (error) {
+    console.error("Failed to delete admin review:", error);
+    return res.status(500).json({ message: "Failed to delete review." });
   }
 });
 
