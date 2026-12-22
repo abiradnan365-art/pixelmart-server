@@ -60,6 +60,9 @@ const DEFAULT_PRODUCTS_LIMIT = 9;
 const MAX_PRODUCTS_LIMIT = 100;
 const DEFAULT_ADMIN_RECORDS_LIMIT = 10;
 const MAX_ADMIN_RECORDS_LIMIT = 100;
+const DEFAULT_ADMIN_REVENUE_CHART_DAYS = 30;
+const MAX_ADMIN_REVENUE_CHART_DAYS = 365;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 await Promise.all([
   products.createIndex({ category: 1 }),
@@ -1172,6 +1175,108 @@ app.get("/api/admin/stats", async (req, res) => {
   } catch (error) {
     console.error("Failed to load admin stats:", error);
     return res.status(500).json({ message: "Failed to load admin stats." });
+  }
+});
+
+app.get("/api/admin/revenue-chart", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const rawDays =
+      typeof req.query.days === "string" ? req.query.days.trim() : "";
+    const parsedDays = rawDays ? Number.parseInt(rawDays, 10) : Number.NaN;
+    const days =
+      Number.isInteger(parsedDays) && parsedDays > 0
+        ? Math.min(parsedDays, MAX_ADMIN_REVENUE_CHART_DAYS)
+        : DEFAULT_ADMIN_REVENUE_CHART_DAYS;
+
+    const now = new Date();
+    const todayUtc = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const startDate = new Date(
+      todayUtc.getTime() - (days - 1) * MS_PER_DAY,
+    );
+    const endDate = new Date(todayUtc.getTime() + MS_PER_DAY);
+
+    const dailyStats = await orders
+      .aggregate([
+        {
+          $match: {
+            status: "paid",
+            createdAt: { $gte: startDate, $lt: endDate },
+          },
+        },
+        {
+          $group: {
+            _id: {
+              $dateToString: {
+                format: "%Y-%m-%d",
+                date: "$createdAt",
+                timezone: "UTC",
+              },
+            },
+            orders: { $sum: 1 },
+            revenue: { $sum: { $ifNull: ["$amount", 0] } },
+            commission: { $sum: { $ifNull: ["$commission", 0] } },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            date: "$_id",
+            orders: 1,
+            revenue: { $round: ["$revenue", 2] },
+            commission: { $round: ["$commission", 2] },
+          },
+        },
+        { $sort: { date: 1 } },
+      ])
+      .toArray();
+
+    const statsByDate = new Map(
+      dailyStats.map((day) => [day.date, day]),
+    );
+
+    const rows = Array.from({ length: days }, (_, index) => {
+      const date = new Date(
+        startDate.getTime() + index * MS_PER_DAY,
+      )
+        .toISOString()
+        .slice(0, 10);
+      const day = statsByDate.get(date);
+
+      return {
+        date,
+        orders: Number(day?.orders ?? 0),
+        revenue: Number(day?.revenue ?? 0),
+        commission: Number(day?.commission ?? 0),
+      };
+    });
+
+    const totals = rows.reduce(
+      (accumulator, row) => ({
+        orders: accumulator.orders + row.orders,
+        revenue: Number((accumulator.revenue + row.revenue).toFixed(2)),
+        commission: Number(
+          (accumulator.commission + row.commission).toFixed(2),
+        ),
+      }),
+      { orders: 0, revenue: 0, commission: 0 },
+    );
+
+    return res.status(200).json({
+      days,
+      currency: "USD",
+      rows,
+      totals,
+    });
+  } catch (error) {
+    console.error("Failed to load admin revenue chart:", error);
+    return res.status(500).json({ message: "Failed to load revenue chart." });
   }
 });
 
