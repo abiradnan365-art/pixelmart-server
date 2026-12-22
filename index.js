@@ -1215,6 +1215,51 @@ function parseAdminPagination(query) {
   return { page, limit };
 }
 
+async function recalculateProductRatingSummary(rawProductId) {
+  const productId =
+    rawProductId !== null && rawProductId !== undefined
+      ? String(rawProductId).trim()
+      : "";
+
+  if (!productId || !ObjectId.isValid(productId)) {
+    return { productId, productRating: 0, productReviewCount: 0 };
+  }
+
+  const productObjectId = new ObjectId(productId);
+  const [ratingAgg] = await reviews
+    .aggregate([
+      {
+        $match: {
+          productId: { $in: [productId, productObjectId] },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          averageRating: { $avg: "$rating" },
+          reviewCount: { $sum: 1 },
+        },
+      },
+    ])
+    .toArray();
+
+  const productRating = Number((ratingAgg?.averageRating ?? 0).toFixed(2));
+  const productReviewCount = ratingAgg?.reviewCount ?? 0;
+
+  await products.updateOne(
+    { _id: productObjectId },
+    {
+      $set: {
+        rating: productRating,
+        reviewCount: productReviewCount,
+        updatedAt: new Date(),
+      },
+    },
+  );
+
+  return { productId, productRating, productReviewCount };
+}
+
 function buildAdminUserRoleCondition(role) {
   if (role === "buyer") {
     return {
@@ -2095,6 +2140,166 @@ app.get("/api/reviews/mine", async (req, res) => {
   }
 });
 
+app.patch("/api/reviews/:id", async (req, res) => {
+  try {
+    const { email, rating, comment } = req.body ?? {};
+    const normalizedEmail =
+      typeof email === "string" ? email.trim().toLowerCase() : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    const buyerAccount = await requireBuyerByEmail(normalizedEmail);
+    if (!buyerAccount) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can edit reviews." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const review = await reviews.findOne({ _id: new ObjectId(id) });
+    if (!review) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const reviewOwner =
+      typeof review.buyerEmail === "string"
+        ? review.buyerEmail.trim().toLowerCase()
+        : "";
+    if (reviewOwner !== normalizedEmail) {
+      return res
+        .status(403)
+        .json({ message: "You can only edit your own review." });
+    }
+
+    const numericRating =
+      typeof rating === "number" || typeof rating === "string"
+        ? Number(rating)
+        : Number.NaN;
+    const normalizedComment =
+      typeof comment === "string" ? comment.trim() : "";
+
+    if (
+      !Number.isInteger(numericRating) ||
+      numericRating < 1 ||
+      numericRating > 5
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Rating must be a whole number between 1 and 5." });
+    }
+
+    if (!normalizedComment) {
+      return res.status(400).json({ message: "Comment is required." });
+    }
+
+    const now = new Date();
+    const updateResult = await reviews.updateOne(
+      { _id: review._id },
+      {
+        $set: {
+          rating: numericRating,
+          comment: normalizedComment,
+          updatedAt: now,
+        },
+      },
+    );
+
+    if (!updateResult.matchedCount) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const ratingSummary = await recalculateProductRatingSummary(
+      review.productId,
+    );
+    const updatedReview = {
+      _id: String(review._id),
+      productId: ratingSummary.productId,
+      productTitle:
+        typeof review.productTitle === "string" ? review.productTitle : "",
+      buyerName: typeof review.buyerName === "string" ? review.buyerName : "",
+      buyerEmail: normalizedEmail,
+      rating: numericRating,
+      comment: normalizedComment,
+      createdAt: review.createdAt ?? null,
+      updatedAt: now,
+    };
+
+    return res.status(200).json({
+      message: "Review updated successfully.",
+      review: updatedReview,
+      productRating: ratingSummary.productRating,
+      productReviewCount: ratingSummary.productReviewCount,
+    });
+  } catch (error) {
+    console.error("Failed to update buyer review:", error);
+    return res.status(500).json({ message: "Failed to update review." });
+  }
+});
+
+app.delete("/api/reviews/:id", async (req, res) => {
+  try {
+    const normalizedEmail =
+      typeof req.query.email === "string"
+        ? req.query.email.trim().toLowerCase()
+        : "";
+
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: "Buyer email is required." });
+    }
+
+    const buyerAccount = await requireBuyerByEmail(normalizedEmail);
+    if (!buyerAccount) {
+      return res
+        .status(403)
+        .json({ message: "Only buyer accounts can delete reviews." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const review = await reviews.findOne({ _id: new ObjectId(id) });
+    if (!review) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const reviewOwner =
+      typeof review.buyerEmail === "string"
+        ? review.buyerEmail.trim().toLowerCase()
+        : "";
+    if (reviewOwner !== normalizedEmail) {
+      return res
+        .status(403)
+        .json({ message: "You can only delete your own review." });
+    }
+
+    const deleteResult = await reviews.deleteOne({ _id: review._id });
+    if (!deleteResult.deletedCount) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    const ratingSummary = await recalculateProductRatingSummary(
+      review.productId,
+    );
+
+    return res.status(200).json({
+      message: "Review deleted successfully.",
+      id: String(review._id),
+      ...ratingSummary,
+    });
+  } catch (error) {
+    console.error("Failed to delete buyer review:", error);
+    return res.status(500).json({ message: "Failed to delete review." });
+  }
+});
+
 app.get("/api/wishlist/mine", async (req, res) => {
   try {
     const rawEmail = req.query.email;
@@ -2553,6 +2758,152 @@ app.get("/api/seller/earnings", async (req, res) => {
   } catch (error) {
     console.error("Failed to load seller earnings:", error);
     return res.status(500).json({ message: "Failed to load seller earnings." });
+  }
+});
+
+app.get("/api/seller/reviews", async (req, res) => {
+  try {
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
+    }
+
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const rawRating =
+      typeof req.query.rating === "string"
+        ? req.query.rating.trim().toLowerCase()
+        : "all";
+    const rating = rawRating || "all";
+
+    if (!ADMIN_REVIEW_RATING_FILTERS.includes(rating)) {
+      return res.status(400).json({
+        message: "Rating must be one of: 1, 2, 3, 4, 5, all.",
+      });
+    }
+
+    const { page, limit } = parseAdminPagination(req.query);
+    const sellerProducts = await products
+      .find(
+        { sellerEmail, status: { $ne: "deleted" } },
+        { projection: { _id: 1, title: 1, image: 1, thumbnail: 1 } },
+      )
+      .toArray();
+
+    if (sellerProducts.length === 0) {
+      return res.status(200).json({
+        reviews: [],
+        total: 0,
+        page,
+        limit,
+        totalPages: 0,
+      });
+    }
+
+    const productMap = new Map(
+      sellerProducts.map((product) => [String(product._id), product]),
+    );
+    const productIdValues = sellerProducts.flatMap((product) => [
+      String(product._id),
+      product._id,
+    ]);
+    const conditions = [{ productId: { $in: productIdValues } }];
+
+    if (rating !== "all") {
+      conditions.push({ rating: Number(rating) });
+    }
+
+    if (search) {
+      const searchPattern = new RegExp(escapeRegex(search), "i");
+      const matchingProductIds = sellerProducts
+        .filter((product) =>
+          searchPattern.test(
+            typeof product.title === "string" ? product.title : "",
+          ),
+        )
+        .flatMap((product) => [String(product._id), product._id]);
+      const searchConditions = [
+        { productTitle: searchPattern },
+        { buyerName: searchPattern },
+        { buyerEmail: searchPattern },
+        { comment: searchPattern },
+      ];
+      if (matchingProductIds.length > 0) {
+        searchConditions.push({ productId: { $in: matchingProductIds } });
+      }
+      conditions.push({ $or: searchConditions });
+    }
+
+    const filter =
+      conditions.length === 1 ? conditions[0] : { $and: conditions };
+
+    const [total, reviewList] = await Promise.all([
+      reviews.countDocuments(filter),
+      reviews
+        .find(filter, {
+          projection: {
+            _id: 1,
+            productId: 1,
+            productTitle: 1,
+            buyerName: 1,
+            buyerEmail: 1,
+            rating: 1,
+            comment: 1,
+            createdAt: 1,
+          },
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    const serializedReviews = reviewList.map((review) => {
+      const productId =
+        review.productId !== null && review.productId !== undefined
+          ? String(review.productId)
+          : "";
+      const product = productMap.get(productId);
+      const productTitle =
+        typeof product?.title === "string" && product.title.trim()
+          ? product.title
+          : typeof review.productTitle === "string"
+            ? review.productTitle
+            : "";
+      const productThumbnail =
+        typeof product?.image === "string" && product.image.trim()
+          ? product.image
+          : typeof product?.thumbnail === "string" && product.thumbnail.trim()
+            ? product.thumbnail
+            : "";
+      const numericRating = Number(review.rating);
+
+      return {
+        _id: String(review._id),
+        productId,
+        productTitle,
+        productThumbnail,
+        buyerName:
+          typeof review.buyerName === "string" ? review.buyerName : "",
+        buyerEmail:
+          typeof review.buyerEmail === "string" ? review.buyerEmail : "",
+        rating: Number.isFinite(numericRating) ? numericRating : 0,
+        comment: typeof review.comment === "string" ? review.comment : "",
+        createdAt: review.createdAt ?? null,
+      };
+    });
+
+    return res.status(200).json({
+      reviews: serializedReviews,
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    });
+  } catch (error) {
+    console.error("Failed to load seller reviews:", error);
+    return res.status(500).json({ message: "Failed to load seller reviews." });
   }
 });
 
