@@ -67,6 +67,7 @@ await Promise.all([
   products.createIndex({ createdAt: -1 }),
   products.createIndex({ totalSales: -1 }),
   products.createIndex({ sellerEmail: 1, status: 1 }),
+  products.createIndex({ status: 1, featured: -1, createdAt: -1 }),
   orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
   orders.createIndex({ buyerEmail: 1, productId: 1 }),
   orders.createIndex({ buyerEmail: 1, status: 1, createdAt: -1 }),
@@ -129,7 +130,8 @@ app.get("/api/home", async (req, res) => {
 
     const [
       categories,
-      featured,
+      featuredApproved,
+      newestApproved,
       trending,
       topSellers,
       statsAgg,
@@ -144,8 +146,16 @@ app.get("/api/home", async (req, res) => {
         ])
         .toArray(),
       products
+        .find(
+          { ...approvedMatch, featured: true },
+          { projection: publicProductProjection },
+        )
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(6)
+        .toArray(),
+      products
         .find(approvedMatch, { projection: publicProductProjection })
-        .sort({ featured: -1, createdAt: -1, _id: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .limit(6)
         .toArray(),
       products
@@ -202,11 +212,53 @@ app.get("/api/home", async (req, res) => {
         ])
         .toArray(),
       reviews
-        .find({}, { projection: { buyerEmail: 0 } })
-        .sort({ createdAt: -1, _id: -1 })
-        .limit(6)
+        .aggregate([
+          {
+            $lookup: {
+              from: "products",
+              let: { reviewProductId: "$productId" },
+              pipeline: [
+                {
+                  $match: {
+                    status: "approved",
+                    $expr: {
+                      $eq: [
+                        "$_id",
+                        {
+                          $convert: {
+                            input: "$$reviewProductId",
+                            to: "objectId",
+                            onError: null,
+                            onNull: null,
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+                { $project: { _id: 1 } },
+              ],
+              as: "reviewedProduct",
+            },
+          },
+          { $match: { "reviewedProduct.0": { $exists: true } } },
+          { $sort: { createdAt: -1, _id: -1 } },
+          { $project: { buyerEmail: 0, reviewedProduct: 0 } },
+          { $limit: 6 },
+        ])
         .toArray(),
     ]);
+
+    const featured = [];
+    const featuredProductIds = new Set();
+
+    for (const product of [...featuredApproved, ...newestApproved]) {
+      if (featured.length >= 6) break;
+      const productId = String(product._id);
+      if (featuredProductIds.has(productId)) continue;
+      featuredProductIds.add(productId);
+      featured.push(product);
+    }
 
     const stats = statsAgg[0] ?? {
       totalProducts: 0,
@@ -473,6 +525,7 @@ app.patch("/api/products/:id", async (req, res) => {
           downloadFileUrl: normalizedDownloadUrl,
           tags: normalizeTags(tags),
           status: nextStatus,
+          featured: false,
           updatedAt: new Date(),
         },
       },
@@ -534,6 +587,7 @@ app.delete("/api/products/:id", async (req, res) => {
         {
           $set: {
             status: "deleted",
+            featured: false,
             deletedAt: new Date(),
             updatedAt: new Date(),
           },
@@ -677,6 +731,7 @@ app.post("/api/products", async (req, res) => {
       sellerName: seller.name ?? normalizedSellerName,
       sellerEmail: seller.email ?? normalizedSellerEmail,
       status: "pending",
+      featured: false,
       totalSales: 0,
       rating: 0,
       createdAt: new Date(),
@@ -765,9 +820,18 @@ app.patch("/api/admin/products/:id/status", async (req, res) => {
       return res.status(404).json({ message: "Product not found." });
     }
 
+    const statusUpdate = {
+      status: normalizedStatus,
+      updatedAt: new Date(),
+    };
+
+    if (normalizedStatus !== "approved") {
+      statusUpdate.featured = false;
+    }
+
     const updatedProduct = await products.findOneAndUpdate(
-      { _id: new ObjectId(id) },
-      { $set: { status: normalizedStatus, updatedAt: new Date() } },
+      { _id: new ObjectId(id), status: { $ne: "deleted" } },
+      { $set: statusUpdate },
       {
         returnDocument: "after",
         projection: { downloadFileUrl: 0, downloadUrl: 0 },
@@ -778,10 +842,167 @@ app.patch("/api/admin/products/:id/status", async (req, res) => {
       return res.status(404).json({ message: "Product not found." });
     }
 
-    return res.status(200).json(updatedProduct);
+    return res.status(200).json({
+      ...updatedProduct,
+      message: `Product "${updatedProduct.title?.trim() || "Untitled product"}" was ${normalizedStatus}.`,
+    });
   } catch (error) {
     console.error("Failed to update product status:", error);
     return res.status(500).json({ message: "Failed to update product status." });
+  }
+});
+
+app.patch("/api/admin/products/:id/featured", async (req, res) => {
+  try {
+    const { email, featured } = req.body ?? {};
+    const adminAccount = await requireAdminByEmail(email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    if (typeof featured !== "boolean") {
+      return res.status(400).json({
+        message: "Featured must be true or false.",
+      });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const existingProduct = await products.findOne(
+      { _id: new ObjectId(id) },
+      { projection: { downloadFileUrl: 0, downloadUrl: 0 } },
+    );
+
+    if (!existingProduct) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const currentStatus = String(existingProduct.status || "")
+      .trim()
+      .toLowerCase();
+
+    if (currentStatus !== "approved") {
+      if (existingProduct.featured !== false) {
+        await products.updateOne(
+          { _id: existingProduct._id },
+          { $set: { featured: false, updatedAt: new Date() } },
+        );
+      }
+
+      if (featured) {
+        return res
+          .status(400)
+          .json({ message: "Only approved products can be featured." });
+      }
+
+      const clearedProduct = await products.findOne(
+        { _id: existingProduct._id },
+        { projection: { downloadFileUrl: 0, downloadUrl: 0 } },
+      );
+
+      return res.status(200).json({
+        ...(clearedProduct ?? existingProduct),
+        featured: false,
+        message:
+          "Only approved products can be featured. Featured status remains off.",
+      });
+    }
+
+    const updatedProduct = await products.findOneAndUpdate(
+      { _id: existingProduct._id, status: "approved" },
+      { $set: { featured, updatedAt: new Date() } },
+      {
+        returnDocument: "after",
+        projection: { downloadFileUrl: 0, downloadUrl: 0 },
+      },
+    );
+
+    if (!updatedProduct) {
+      await products.updateOne(
+        { _id: existingProduct._id },
+        { $set: { featured: false, updatedAt: new Date() } },
+      );
+      return res
+        .status(409)
+        .json({ message: "Only approved products can be featured." });
+    }
+
+    return res.status(200).json({
+      ...updatedProduct,
+      message: featured
+        ? "Product is now featured on the homepage."
+        : "Product was removed from featured.",
+    });
+  } catch (error) {
+    console.error("Failed to update product featured status:", error);
+    return res
+      .status(500)
+      .json({ message: "Failed to update product featured status." });
+  }
+});
+
+app.delete("/api/admin/products/:id", async (req, res) => {
+  try {
+    const adminAccount = await requireAdminByEmail(req.query.email);
+    if (!adminAccount) {
+      return res.status(403).json({ message: "Admin access required." });
+    }
+
+    const id = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!ObjectId.isValid(id)) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const existingProduct = await products.findOne({
+      _id: new ObjectId(id),
+      status: { $ne: "deleted" },
+    });
+
+    if (!existingProduct) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const paidOrdersCount = await orders.countDocuments({
+      productId: { $in: [String(existingProduct._id), existingProduct._id] },
+      status: "paid",
+    });
+
+    if (paidOrdersCount > 0) {
+      await products.updateOne(
+        { _id: existingProduct._id },
+        {
+          $set: {
+            status: "deleted",
+            featured: false,
+            deletedAt: new Date(),
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      return res.status(200).json({
+        deleted: true,
+        mode: "soft",
+        id: String(existingProduct._id),
+        message:
+          "Product has paid orders, so it was archived and unfeatured to preserve buyer order history and downloads.",
+      });
+    }
+
+    await products.deleteOne({ _id: existingProduct._id });
+
+    return res.status(200).json({
+      deleted: true,
+      mode: "hard",
+      id: String(existingProduct._id),
+      message: "Product deleted permanently.",
+    });
+  } catch (error) {
+    console.error("Failed to delete product as admin:", error);
+    return res.status(500).json({ message: "Failed to delete product." });
   }
 });
 
