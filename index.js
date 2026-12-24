@@ -4,10 +4,12 @@ import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
 import Stripe from "stripe";
 import { GoogleGenAI } from "@google/genai";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express(); 
 const port = process.env.PORT || 5000;
 const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
+const JWKS = createRemoteJWKSet(new URL(`${CLIENT_URL}/api/auth/jwks`));
 const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
   : null;
@@ -18,6 +20,73 @@ const stripe = process.env.STRIPE_SECRET_KEY
 
 app.use(express.json());
 app.use(cors());
+
+async function verifyJWT(req, res, next) {
+  const authorization =
+    typeof req.headers.authorization === "string"
+      ? req.headers.authorization.trim()
+      : "";
+  const match = /^Bearer\s+(.+)$/i.exec(authorization);
+
+  if (!match) {
+    return res.status(401).json({ message: "Authentication required." });
+  }
+
+  try {
+    const { payload } = await jwtVerify(match[1].trim(), JWKS, {
+      issuer: CLIENT_URL,
+      audience: CLIENT_URL,
+    });
+
+    const tokenEmail =
+      typeof payload.email === "string"
+        ? payload.email.trim().toLowerCase()
+        : "";
+    const tokenRole =
+      typeof payload.role === "string" && payload.role.trim()
+        ? payload.role.trim().toLowerCase()
+        : "buyer";
+
+    if (typeof payload.sub !== "string" || !payload.sub || !tokenEmail) {
+      return res.status(401).json({ message: "Invalid access token." });
+    }
+
+    req.user = {
+      id: payload.sub,
+      email: tokenEmail,
+      role: tokenRole,
+    };
+
+    return next();
+  } catch (error) {
+    return res.status(401).json({ message: "Invalid or expired token." });
+  }
+}
+
+function requireRole(...roles) {
+  const allowedRoles = roles.map((role) => String(role).trim().toLowerCase());
+  const roleLabel = allowedRoles.length === 1 ? allowedRoles[0] : "";
+
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ message: "Authentication required." });
+    }
+
+    const currentRole = String(req.user.role || "").trim().toLowerCase();
+    if (!allowedRoles.includes(currentRole)) {
+      const capitalized = roleLabel
+        ? roleLabel.charAt(0).toUpperCase() + roleLabel.slice(1)
+        : "";
+      return res.status(403).json({
+        message: capitalized
+          ? `${capitalized} access required.`
+          : "You do not have permission to access this resource.",
+      });
+    }
+
+    return next();
+  };
+}
 
 const client = new MongoClient(`mongodb://${process.env.DB_USER}:${process.env.DB_PASSWORD}@ac-zunyojn-shard-00-00.azn0teo.mongodb.net:27017,ac-zunyojn-shard-00-01.azn0teo.mongodb.net:27017,ac-zunyojn-shard-00-02.azn0teo.mongodb.net:27017/?ssl=true&replicaSet=atlas-ic6asq-shard-0&authSource=admin`);
 
@@ -370,12 +439,7 @@ app.get("/api/home", async (req, res) => {
   }
 });
 
-app.get("/users", async (req, res) => {
-  const adminAccount = await requireAdminByEmail(req.query.email);
-  if (!adminAccount) {
-    return res.status(403).json({ message: "Admin access required." });
-  }
-
+app.get("/users", verifyJWT, requireRole("admin"), async (req, res) => {
   const cursor = users.find({});
   const result = await cursor.toArray();
   res.send(result);
@@ -447,9 +511,9 @@ app.get("/api/products", async (req, res) => {
   }
 });
 
-app.get("/api/products/mine", async (req, res) => {
+app.get("/api/products/mine", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -468,9 +532,9 @@ app.get("/api/products/mine", async (req, res) => {
   }
 });
 
-app.get("/api/products/mine/:id", async (req, res) => {
+app.get("/api/products/mine/:id", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -508,10 +572,9 @@ app.get("/api/products/mine/:id", async (req, res) => {
   }
 });
 
-app.patch("/api/products/:id", async (req, res) => {
+app.patch("/api/products/:id", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
     const {
-      email,
       title,
       description,
       category,
@@ -523,7 +586,7 @@ app.patch("/api/products/:id", async (req, res) => {
       tags,
     } = req.body ?? {};
 
-    const sellerAccount = await requireSellerByEmail(email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -638,9 +701,9 @@ app.patch("/api/products/:id", async (req, res) => {
   }
 });
 
-app.delete("/api/products/:id", async (req, res) => {
+app.delete("/api/products/:id", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -735,7 +798,7 @@ app.get("/api/products/:id", async (req, res) => {
   }
 });
 
-app.post("/api/products", async (req, res) => {
+app.post("/api/products", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
     const {
       title,
@@ -747,7 +810,6 @@ app.post("/api/products", async (req, res) => {
       tags,
       sellerId,
       sellerName,
-      sellerEmail,
     } = req.body ?? {};
 
     const normalizedTitle =
@@ -763,8 +825,6 @@ app.post("/api/products", async (req, res) => {
       typeof sellerId === "string" ? sellerId.trim() : "";
     const normalizedSellerName =
       typeof sellerName === "string" ? sellerName.trim() : "";
-    const normalizedSellerEmail =
-      typeof sellerEmail === "string" ? sellerEmail.trim().toLowerCase() : "";
     const normalizedPrice =
       typeof price === "number" || typeof price === "string"
         ? Number(price)
@@ -775,10 +835,7 @@ app.post("/api/products", async (req, res) => {
       !normalizedDescription ||
       !normalizedCategory ||
       !normalizedImage ||
-      !normalizedDownloadUrl ||
-      !normalizedSellerId ||
-      !normalizedSellerName ||
-      !normalizedSellerEmail
+      !normalizedDownloadUrl
     ) {
       return res.status(400).json({ message: "All required fields must be filled." });
     }
@@ -799,17 +856,18 @@ app.post("/api/products", async (req, res) => {
       return res.status(400).json({ message: "Download URL must be a valid URL." });
     }
 
-    const seller = await users.findOne({ email: normalizedSellerEmail });
+    const sellerEmail = req.user.email;
+    const seller = await users.findOne({ email: sellerEmail });
 
     if (!seller) {
       return res.status(403).json({ message: "Seller account not found." });
     }
 
-    if (seller.role !== "seller") {
+    if (String(seller.role || "").trim().toLowerCase() !== "seller") {
       return res.status(403).json({ message: "Only seller accounts can add products." });
     }
 
-    if (String(seller._id) !== normalizedSellerId) {
+    if (normalizedSellerId && String(seller._id) !== normalizedSellerId) {
       return res.status(403).json({ message: "Seller account mismatch." });
     }
 
@@ -823,7 +881,7 @@ app.post("/api/products", async (req, res) => {
       tags: normalizeTags(tags),
       sellerId: String(seller._id),
       sellerName: seller.name ?? normalizedSellerName,
-      sellerEmail: seller.email ?? normalizedSellerEmail,
+      sellerEmail,
       status: "pending",
       featured: false,
       totalSales: 0,
@@ -860,9 +918,9 @@ async function requireAdminByEmail(rawEmail) {
   return account;
 }
 
-app.get("/api/admin/products", async (req, res) => {
+app.get("/api/admin/products", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -892,10 +950,10 @@ app.get("/api/admin/products", async (req, res) => {
   }
 });
 
-app.patch("/api/admin/products/:id/status", async (req, res) => {
+app.patch("/api/admin/products/:id/status", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const { email, status } = req.body ?? {};
-    const adminAccount = await requireAdminByEmail(email);
+    const { status } = req.body ?? {};
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -946,10 +1004,10 @@ app.patch("/api/admin/products/:id/status", async (req, res) => {
   }
 });
 
-app.patch("/api/admin/products/:id/featured", async (req, res) => {
+app.patch("/api/admin/products/:id/featured", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const { email, featured } = req.body ?? {};
-    const adminAccount = await requireAdminByEmail(email);
+    const { featured } = req.body ?? {};
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1038,9 +1096,9 @@ app.patch("/api/admin/products/:id/featured", async (req, res) => {
   }
 });
 
-app.delete("/api/admin/products/:id", async (req, res) => {
+app.delete("/api/admin/products/:id", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1100,9 +1158,9 @@ app.delete("/api/admin/products/:id", async (req, res) => {
   }
 });
 
-app.get("/api/admin/stats", async (req, res) => {
+app.get("/api/admin/stats", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1269,9 +1327,9 @@ app.get("/api/admin/stats", async (req, res) => {
   }
 });
 
-app.get("/api/admin/revenue-chart", async (req, res) => {
+app.get("/api/admin/revenue-chart", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1371,9 +1429,9 @@ app.get("/api/admin/revenue-chart", async (req, res) => {
   }
 });
 
-app.get("/api/admin/orders", async (req, res) => {
+app.get("/api/admin/orders", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1450,9 +1508,9 @@ app.get("/api/admin/orders", async (req, res) => {
   }
 });
 
-app.get("/api/admin/payments", async (req, res) => {
+app.get("/api/admin/payments", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1720,9 +1778,9 @@ async function deleteUserAuthRecords(userId) {
   );
 }
 
-app.get("/api/admin/users", async (req, res) => {
+app.get("/api/admin/users", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1794,9 +1852,9 @@ app.get("/api/admin/users", async (req, res) => {
   }
 });
 
-app.patch("/api/admin/users/:id/role", async (req, res) => {
+app.patch("/api/admin/users/:id/role", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.body?.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1865,9 +1923,9 @@ app.patch("/api/admin/users/:id/role", async (req, res) => {
   }
 });
 
-app.delete("/api/admin/users/:id", async (req, res) => {
+app.delete("/api/admin/users/:id", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -1927,9 +1985,9 @@ app.delete("/api/admin/users/:id", async (req, res) => {
   }
 });
 
-app.get("/api/admin/reviews", async (req, res) => {
+app.get("/api/admin/reviews", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -2008,9 +2066,9 @@ app.get("/api/admin/reviews", async (req, res) => {
   }
 });
 
-app.delete("/api/admin/reviews/:id", async (req, res) => {
+app.delete("/api/admin/reviews/:id", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -2084,21 +2142,16 @@ app.delete("/api/admin/reviews/:id", async (req, res) => {
   }
 });
 
-app.post("/api/checkout", async (req, res) => {
+app.post("/api/checkout", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
     if (!stripe) {
       return res.status(500).json({ message: "Stripe is not configured on the server." });
     }
 
-    const { email, productId } = req.body ?? {};
-    const normalizedEmail =
-      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const { productId } = req.body ?? {};
+    const normalizedEmail = req.user.email;
     const normalizedProductId =
       typeof productId === "string" ? productId.trim() : "";
-
-    if (!normalizedEmail) {
-      return res.status(403).json({ message: "Only buyer accounts can purchase products." });
-    }
 
     const buyer = await users.findOne({ email: normalizedEmail });
     if (!buyer || String(buyer.role || "").trim().toLowerCase() !== "buyer") {
@@ -2306,9 +2359,9 @@ app.post("/api/checkout/verify", async (req, res) => {
   }
 });
 
-app.get("/api/orders/mine", async (req, res) => {
+app.get("/api/orders/mine", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const buyerAccount = await requireBuyerByEmail(req.query.email);
+    const buyerAccount = await requireBuyerByEmail(req.user.email);
     if (!buyerAccount) {
       return res.status(403).json({ message: "Buyer access required." });
     }
@@ -2355,11 +2408,10 @@ app.get("/api/orders/mine", async (req, res) => {
   }
 });
 
-app.post("/api/reviews", async (req, res) => {
+app.post("/api/reviews", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const { email, productId, rating, comment } = req.body ?? {};
-    const normalizedEmail =
-      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const { productId, rating, comment } = req.body ?? {};
+    const normalizedEmail = req.user.email;
     const normalizedProductId =
       typeof productId === "string" ? productId.trim() : "";
     const numericRating =
@@ -2368,10 +2420,6 @@ app.post("/api/reviews", async (req, res) => {
         : Number.NaN;
     const normalizedComment =
       typeof comment === "string" ? comment.trim() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
-    }
 
     if (!ObjectId.isValid(normalizedProductId)) {
       return res.status(404).json({ message: "Product not found." });
@@ -2524,15 +2572,9 @@ app.get("/api/reviews/product/:productId", async (req, res) => {
   }
 });
 
-app.get("/api/reviews/mine", async (req, res) => {
+app.get("/api/reviews/mine", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const rawEmail = req.query.email;
-    const normalizedEmail =
-      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
-    }
+    const normalizedEmail = req.user.email;
 
     const buyer = await users.findOne({ email: normalizedEmail });
     if (
@@ -2556,15 +2598,10 @@ app.get("/api/reviews/mine", async (req, res) => {
   }
 });
 
-app.patch("/api/reviews/:id", async (req, res) => {
+app.patch("/api/reviews/:id", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const { email, rating, comment } = req.body ?? {};
-    const normalizedEmail =
-      typeof email === "string" ? email.trim().toLowerCase() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
-    }
+    const { rating, comment } = req.body ?? {};
+    const normalizedEmail = req.user.email;
 
     const buyerAccount = await requireBuyerByEmail(normalizedEmail);
     if (!buyerAccount) {
@@ -2658,16 +2695,9 @@ app.patch("/api/reviews/:id", async (req, res) => {
   }
 });
 
-app.delete("/api/reviews/:id", async (req, res) => {
+app.delete("/api/reviews/:id", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const normalizedEmail =
-      typeof req.query.email === "string"
-        ? req.query.email.trim().toLowerCase()
-        : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
-    }
+    const normalizedEmail = req.user.email;
 
     const buyerAccount = await requireBuyerByEmail(normalizedEmail);
     if (!buyerAccount) {
@@ -2716,15 +2746,9 @@ app.delete("/api/reviews/:id", async (req, res) => {
   }
 });
 
-app.get("/api/wishlist/mine", async (req, res) => {
+app.get("/api/wishlist/mine", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const rawEmail = req.query.email;
-    const normalizedEmail =
-      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
-    }
+    const normalizedEmail = req.user.email;
 
     const buyer = await users.findOne({ email: normalizedEmail });
     if (
@@ -2781,17 +2805,12 @@ app.get("/api/wishlist/mine", async (req, res) => {
   }
 });
 
-app.post("/api/wishlist/toggle", async (req, res) => {
+app.post("/api/wishlist/toggle", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const { email, productId } = req.body ?? {};
-    const normalizedEmail =
-      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const { productId } = req.body ?? {};
+    const normalizedEmail = req.user.email;
     const normalizedProductId =
       typeof productId === "string" ? productId.trim() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
-    }
 
     if (!normalizedProductId) {
       return res.status(400).json({ message: "Product id is required." });
@@ -2861,21 +2880,16 @@ app.post("/api/wishlist/toggle", async (req, res) => {
   }
 });
 
-app.post("/api/seller-applications", async (req, res) => {
+app.post("/api/seller-applications", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const { email, shopName, description, portfolioUrl } = req.body ?? {};
-    const normalizedEmail =
-      typeof email === "string" ? email.trim().toLowerCase() : "";
+    const { shopName, description, portfolioUrl } = req.body ?? {};
+    const normalizedEmail = req.user.email;
     const normalizedShopName =
       typeof shopName === "string" ? shopName.trim() : "";
     const normalizedDescription =
       typeof description === "string" ? description.trim() : "";
     const normalizedPortfolioUrl =
       typeof portfolioUrl === "string" ? portfolioUrl.trim() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Applicant email is required." });
-    }
 
     if (!normalizedShopName) {
       return res.status(400).json({ message: "Shop name is required." });
@@ -2942,9 +2956,9 @@ app.post("/api/seller-applications", async (req, res) => {
   }
 });
 
-app.get("/api/seller-applications/mine", async (req, res) => {
+app.get("/api/seller-applications/mine", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const buyerAccount = await requireBuyerByEmail(req.query.email);
+    const buyerAccount = await requireBuyerByEmail(req.user.email);
     if (!buyerAccount) {
       return res.status(403).json({ message: "Buyer access required." });
     }
@@ -2967,9 +2981,9 @@ app.get("/api/seller-applications/mine", async (req, res) => {
   }
 });
 
-app.get("/api/admin/seller-applications", async (req, res) => {
+app.get("/api/admin/seller-applications", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.query.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -3001,9 +3015,9 @@ app.get("/api/admin/seller-applications", async (req, res) => {
   }
 });
 
-app.patch("/api/admin/seller-applications/:id/status", async (req, res) => {
+app.patch("/api/admin/seller-applications/:id/status", verifyJWT, requireRole("admin"), async (req, res) => {
   try {
-    const adminAccount = await requireAdminByEmail(req.body?.email);
+    const adminAccount = await requireAdminByEmail(req.user.email);
     if (!adminAccount) {
       return res.status(403).json({ message: "Admin access required." });
     }
@@ -3073,9 +3087,9 @@ async function requireSellerByEmail(rawEmail) {
   return account;
 }
 
-app.get("/api/seller/sales", async (req, res) => {
+app.get("/api/seller/sales", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -3093,9 +3107,9 @@ app.get("/api/seller/sales", async (req, res) => {
   }
 });
 
-app.get("/api/seller/earnings", async (req, res) => {
+app.get("/api/seller/earnings", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -3178,9 +3192,9 @@ app.get("/api/seller/earnings", async (req, res) => {
   }
 });
 
-app.get("/api/seller/reviews", async (req, res) => {
+app.get("/api/seller/reviews", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
@@ -3341,9 +3355,9 @@ async function requireBuyerByEmail(rawEmail) {
   return account;
 }
 
-app.get("/api/dashboard/buyer", async (req, res) => {
+app.get("/api/dashboard/buyer", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
-    const buyerAccount = await requireBuyerByEmail(req.query.email);
+    const buyerAccount = await requireBuyerByEmail(req.user.email);
     if (!buyerAccount) {
       return res.status(403).json({ message: "Buyer access required." });
     }
@@ -3465,9 +3479,9 @@ app.get("/api/dashboard/buyer", async (req, res) => {
   }
 });
 
-app.get("/api/dashboard/seller", async (req, res) => {
+app.get("/api/dashboard/seller", verifyJWT, requireRole("seller"), async (req, res) => {
   try {
-    const sellerAccount = await requireSellerByEmail(req.query.email);
+    const sellerAccount = await requireSellerByEmail(req.user.email);
     if (!sellerAccount) {
       return res.status(403).json({ message: "Seller access required." });
     }
