@@ -3,12 +3,17 @@ import cors from "cors";
 import 'dotenv/config';
 import { MongoClient, ObjectId } from 'mongodb';
 import Stripe from "stripe";
+import { GoogleGenAI } from "@google/genai";
 
 const app = express(); 
 const port = process.env.PORT || 5000;
 const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
 const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
+  : null;
+
+  const ai = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
   : null;
 
 app.use(express.json());
@@ -124,6 +129,88 @@ function normalizeTags(tags) {
 
 app.get("/", (req, res) => {
   res.send("Hello from the server!");
+});
+
+app.post("/api/ai/chat", async (req, res) => {
+  try {
+    if (!ai) {
+      return res.status(500).json({ message: "Gemini API key is missing." });
+    }
+
+    const message =
+      typeof req.body?.message === "string" ? req.body.message.trim() : "";
+
+    if (!message) {
+      return res.status(400).json({ message: "Message is required." });
+    }
+
+    const approvedProducts = await products
+      .find(
+        { status: "approved" },
+        { projection: { downloadFileUrl: 0, downloadUrl: 0 } },
+      )
+      .sort({ totalSales: -1, createdAt: -1 })
+      .limit(30)
+      .toArray();
+
+    const safeProducts = approvedProducts.map((product) => ({
+      id: String(product._id),
+      title: product.title,
+      description: product.description,
+      category: product.category,
+      price: product.price,
+      rating: product.rating ?? 0,
+      totalSales: product.totalSales ?? 0,
+      sellerName: product.sellerName,
+      image: product.image,
+      tags: product.tags ?? [],
+    }));
+
+    const prompt = `
+You are PixelMart's AI product finder.
+Recommend products only from the provided list.
+Never invent a product, price, rating, or link.
+Prices are in USD.
+Recommend maximum 4 products.
+If nothing matches, return an empty recommendedIds array.
+
+Return only valid JSON in this format:
+{"reply":"your short answer","recommendedIds":["product-id"]}
+
+User message: ${message}
+
+Products:
+${JSON.stringify(safeProducts)}
+`;
+
+    const response = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+      },
+    });
+
+    const aiResult = JSON.parse(response.text);
+    const recommendedIds = Array.isArray(aiResult.recommendedIds)
+      ? aiResult.recommendedIds.slice(0, 4)
+      : [];
+
+    const recommendedProducts = recommendedIds
+      .map((id) => safeProducts.find((product) => product.id === id))
+      .filter(Boolean);
+
+    return res.status(200).json({
+      reply:
+        typeof aiResult.reply === "string"
+          ? aiResult.reply
+          : "Here are some products you may like.",
+      recommendedProducts,
+    });
+  } catch (error) {
+    console.error("Gemini chat failed:", error);
+    return res.status(500).json({ message: "AI chat failed. Please try again." });
+  }
 });
 
 app.get("/api/home", async (req, res) => {
@@ -284,6 +371,11 @@ app.get("/api/home", async (req, res) => {
 });
 
 app.get("/users", async (req, res) => {
+  const adminAccount = await requireAdminByEmail(req.query.email);
+  if (!adminAccount) {
+    return res.status(403).json({ message: "Admin access required." });
+  }
+
   const cursor = users.find({});
   const result = await cursor.toArray();
   res.send(result);
@@ -357,16 +449,15 @@ app.get("/api/products", async (req, res) => {
 
 app.get("/api/products/mine", async (req, res) => {
   try {
-    const rawEmail = req.query.email;
-    const normalizedEmail =
-      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Seller email is required." });
+    const sellerAccount = await requireSellerByEmail(req.query.email);
+    if (!sellerAccount) {
+      return res.status(403).json({ message: "Seller access required." });
     }
 
+    const sellerEmail = String(sellerAccount.email || "").trim().toLowerCase();
+
     const sellerProducts = await products
-      .find({ sellerEmail: normalizedEmail, status: { $ne: "deleted" } })
+      .find({ sellerEmail, status: { $ne: "deleted" } })
       .sort({ createdAt: -1 })
       .toArray();
 
@@ -2217,16 +2308,15 @@ app.post("/api/checkout/verify", async (req, res) => {
 
 app.get("/api/orders/mine", async (req, res) => {
   try {
-    const rawEmail = req.query.email;
-    const normalizedEmail =
-      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Buyer email is required." });
+    const buyerAccount = await requireBuyerByEmail(req.query.email);
+    if (!buyerAccount) {
+      return res.status(403).json({ message: "Buyer access required." });
     }
 
+    const buyerEmail = String(buyerAccount.email || "").trim().toLowerCase();
+
     const buyerOrders = await orders
-      .find({ buyerEmail: normalizedEmail, status: "paid" })
+      .find({ buyerEmail, status: "paid" })
       .sort({ createdAt: -1, _id: -1 })
       .toArray();
 
@@ -2854,16 +2944,17 @@ app.post("/api/seller-applications", async (req, res) => {
 
 app.get("/api/seller-applications/mine", async (req, res) => {
   try {
-    const rawEmail = req.query.email;
-    const normalizedEmail =
-      typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Applicant email is required." });
+    const buyerAccount = await requireBuyerByEmail(req.query.email);
+    if (!buyerAccount) {
+      return res.status(403).json({ message: "Buyer access required." });
     }
 
+    const applicantEmail = String(buyerAccount.email || "")
+      .trim()
+      .toLowerCase();
+
     const application = await sellerApplications.findOne(
-      { applicantEmail: normalizedEmail },
+      { applicantEmail },
       { sort: { createdAt: -1, _id: -1 } },
     );
 
