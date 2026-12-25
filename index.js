@@ -169,6 +169,16 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function parseNonNegativeNumberQuery(value) {
+  if (typeof value !== "string") return null;
+
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 function isValidHttpUrl(value) {
   try {
     const url = new URL(value);
@@ -463,6 +473,11 @@ app.get("/api/products", async (req, res) => {
       typeof req.query.limit === "string"
         ? Number.parseInt(req.query.limit, 10)
         : Number.NaN;
+    const minPrice = parseNonNegativeNumberQuery(req.query.minPrice);
+    const maxPrice = parseNonNegativeNumberQuery(req.query.maxPrice);
+    const parsedMinRating = parseNonNegativeNumberQuery(req.query.minRating);
+    const minRating =
+      parsedMinRating !== null && parsedMinRating <= 5 ? parsedMinRating : null;
 
     const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
     const limit =
@@ -489,6 +504,16 @@ app.get("/api/products", async (req, res) => {
         { description: searchPattern },
         { tags: searchPattern },
       ];
+    }
+
+    if (minPrice !== null || maxPrice !== null) {
+      filter.price = {};
+      if (minPrice !== null) filter.price.$gte = minPrice;
+      if (maxPrice !== null) filter.price.$lte = maxPrice;
+    }
+
+    if (minRating !== null && minRating > 0) {
+      filter.rating = { $gte: minRating };
     }
 
     const total = await products.countDocuments(filter);
