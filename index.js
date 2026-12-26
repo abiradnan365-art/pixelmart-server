@@ -1213,6 +1213,7 @@ app.get("/api/admin/stats", verifyJWT, requireRole("admin"), async (req, res) =>
         .toArray(),
       products
         .aggregate([
+          { $match: { status: { $ne: "deleted" } } },
           {
             $facet: {
               total: [{ $count: "count" }],
@@ -1277,6 +1278,7 @@ app.get("/api/admin/stats", verifyJWT, requireRole("admin"), async (req, res) =>
         .toArray(),
       products
         .aggregate([
+          { $match: { status: { $ne: "deleted" } } },
           { $sort: { totalSales: -1, createdAt: -1, _id: -1 } },
           { $limit: 5 },
           {
@@ -2243,11 +2245,20 @@ app.post("/api/checkout", verifyJWT, requireRole("buyer"), async (req, res) => {
   }
 });
 
-app.post("/api/checkout/verify", async (req, res) => {
+app.post("/api/checkout/verify", verifyJWT, requireRole("buyer"), async (req, res) => {
   try {
     if (!stripe) {
       return res.status(500).json({ message: "Stripe is not configured on the server." });
     }
+
+    const buyerAccount = await requireBuyerByEmail(req.user.email);
+    if (!buyerAccount) {
+      return res.status(403).json({ message: "Buyer access required." });
+    }
+
+    const buyerEmail = String(buyerAccount.email || req.user.email || "")
+      .trim()
+      .toLowerCase();
 
     const rawSessionId = req.body?.sessionId;
     const sessionId =
@@ -2268,6 +2279,16 @@ app.post("/api/checkout/verify", async (req, res) => {
 
     const existingOrder = await orders.findOne({ stripeSessionId: session.id });
     if (existingOrder) {
+      const orderBuyerEmail = String(existingOrder.buyerEmail || "")
+        .trim()
+        .toLowerCase();
+
+      if (!orderBuyerEmail || orderBuyerEmail !== buyerEmail) {
+        return res.status(403).json({
+          message: "You do not have access to this order.",
+        });
+      }
+
       const existingProduct = ObjectId.isValid(existingOrder.productId)
         ? await products.findOne({ _id: new ObjectId(existingOrder.productId) })
         : null;
@@ -2279,12 +2300,19 @@ app.post("/api/checkout/verify", async (req, res) => {
       });
     }
 
-    const productId = String(session.metadata?.productId || "").trim();
-    const buyerEmail = String(
+    const sessionBuyerEmail = String(
       session.metadata?.buyerEmail || session.customer_email || "",
     )
       .trim()
       .toLowerCase();
+
+    if (!sessionBuyerEmail || sessionBuyerEmail !== buyerEmail) {
+      return res.status(403).json({
+        message: "This checkout session does not belong to your account.",
+      });
+    }
+
+    const productId = String(session.metadata?.productId || "").trim();
     const sellerEmailMeta = String(session.metadata?.sellerEmail || "")
       .trim()
       .toLowerCase();
@@ -2298,9 +2326,7 @@ app.post("/api/checkout/verify", async (req, res) => {
       return res.status(404).json({ message: "Purchased product not found." });
     }
 
-    const buyer = buyerEmail
-      ? await users.findOne({ email: buyerEmail })
-      : null;
+    const buyer = buyerAccount;
 
     const amount = Number(
       (
@@ -3588,6 +3614,9 @@ app.get("/api/dashboard/seller", verifyJWT, requireRole("seller"), async (req, r
                     _id: null,
                     paidSalesCount: { $sum: 1 },
                     grossSales: { $sum: { $ifNull: ["$amount", 0] } },
+                    totalEarning: {
+                      $sum: { $ifNull: ["$sellerEarning", 0] },
+                    },
                   },
                 },
                 {
@@ -3595,9 +3624,7 @@ app.get("/api/dashboard/seller", verifyJWT, requireRole("seller"), async (req, r
                     _id: 0,
                     paidSalesCount: 1,
                     grossSales: { $round: ["$grossSales", 2] },
-                    totalEarning: {
-                      $round: [{ $multiply: ["$grossSales", 0.9] }, 2],
-                    },
+                    totalEarning: { $round: ["$totalEarning", 2] },
                   },
                 },
               ],
