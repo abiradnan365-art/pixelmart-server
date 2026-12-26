@@ -9,6 +9,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 const app = express(); 
 const port = process.env.PORT || 5000;
 const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
+const ALLOWED_ORIGINS = [...new Set([CLIENT_URL, "http://localhost:3000"])];
 const JWKS = createRemoteJWKSet(new URL(`${CLIENT_URL}/api/auth/jwks`));
 const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY)
@@ -19,7 +20,7 @@ const stripe = process.env.STRIPE_SECRET_KEY
   : null;
 
 app.use(express.json());
-app.use(cors());
+app.use(cors({ origin: ALLOWED_ORIGINS }));
 
 async function verifyJWT(req, res, next) {
   const authorization =
@@ -88,20 +89,31 @@ function requireRole(...roles) {
   };
 }
 
-const client = new MongoClient(`mongodb://${process.env.DB_USER}:${process.env.DB_PASSWORD}@ac-zunyojn-shard-00-00.azn0teo.mongodb.net:27017,ac-zunyojn-shard-00-01.azn0teo.mongodb.net:27017,ac-zunyojn-shard-00-02.azn0teo.mongodb.net:27017/?ssl=true&replicaSet=atlas-ic6asq-shard-0&authSource=admin`);
+const mongoGlobal = globalThis;
+const client =
+  mongoGlobal.__pixelmartMongoClient ??
+  new MongoClient(`mongodb://${process.env.DB_USER}:${process.env.DB_PASSWORD}@ac-zunyojn-shard-00-00.azn0teo.mongodb.net:27017,ac-zunyojn-shard-00-01.azn0teo.mongodb.net:27017,ac-zunyojn-shard-00-02.azn0teo.mongodb.net:27017/?ssl=true&replicaSet=atlas-ic6asq-shard-0&authSource=admin`);
+mongoGlobal.__pixelmartMongoClient = client;
 
 export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.dir(err);
+  if (!mongoGlobal.__pixelmartMongoConnection) {
+    mongoGlobal.__pixelmartMongoConnection = (async () => {
+      try {
+        await client.connect();
+        console.log("You successfully connected to MongoDB!");
+        return client;
+      } catch (err) {
+        mongoGlobal.__pixelmartMongoConnection = null;
+        console.error("Failed to connect to MongoDB:", err?.message || err);
+        throw err;
+      }
+    })();
   }
+
+  return mongoGlobal.__pixelmartMongoConnection;
 }
 
-const connectedClient = await connectToMongoDB();
-const database = connectedClient.db("pixelmartdb");
+const database = client.db("pixelmartdb");
 const users = database.collection("user");
 const products = database.collection("products");
 const orders = database.collection("orders");
@@ -138,32 +150,60 @@ const DEFAULT_ADMIN_REVENUE_CHART_DAYS = 30;
 const MAX_ADMIN_REVENUE_CHART_DAYS = 365;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-await Promise.all([
-  products.createIndex({ category: 1 }),
-  products.createIndex({ status: 1 }),
-  products.createIndex({ createdAt: -1 }),
-  products.createIndex({ totalSales: -1 }),
-  products.createIndex({ sellerEmail: 1, status: 1 }),
-  products.createIndex({ status: 1, featured: -1, createdAt: -1 }),
-  orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
-  orders.createIndex({ buyerEmail: 1, productId: 1 }),
-  orders.createIndex({ buyerEmail: 1, status: 1, createdAt: -1 }),
-  orders.createIndex({ sellerEmail: 1, status: 1, createdAt: -1 }),
-  orders.createIndex({ status: 1, createdAt: -1 }),
-  orders.createIndex({ createdAt: -1 }),
-  payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
-  payments.createIndex({ status: 1, createdAt: -1 }),
-  payments.createIndex({ buyerEmail: 1, createdAt: -1 }),
-  payments.createIndex({ sellerEmail: 1, createdAt: -1 }),
-  users.createIndex({ createdAt: -1 }),
-  users.createIndex({ role: 1, createdAt: -1 }),
-  reviews.createIndex({ productId: 1, createdAt: -1 }),
-  reviews.createIndex({ buyerEmail: 1, productId: 1 }, { unique: true }),
-  reviews.createIndex({ createdAt: -1 }),
-  reviews.createIndex({ rating: 1, createdAt: -1 }),
-  sellerApplications.createIndex({ applicantEmail: 1, status: 1 }),
-  sellerApplications.createIndex({ status: 1, createdAt: -1 }),
-]);
+let databaseReadyPromise = mongoGlobal.__pixelmartDatabaseReadyPromise ?? null;
+
+async function ensureDatabaseReady() {
+  if (!databaseReadyPromise) {
+    databaseReadyPromise = (async () => {
+      await connectToMongoDB();
+      await Promise.all([
+        products.createIndex({ category: 1 }),
+        products.createIndex({ status: 1 }),
+        products.createIndex({ createdAt: -1 }),
+        products.createIndex({ totalSales: -1 }),
+        products.createIndex({ sellerEmail: 1, status: 1 }),
+        products.createIndex({ status: 1, featured: -1, createdAt: -1 }),
+        orders.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+        orders.createIndex({ buyerEmail: 1, productId: 1 }),
+        orders.createIndex({ buyerEmail: 1, status: 1, createdAt: -1 }),
+        orders.createIndex({ sellerEmail: 1, status: 1, createdAt: -1 }),
+        orders.createIndex({ status: 1, createdAt: -1 }),
+        orders.createIndex({ createdAt: -1 }),
+        payments.createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
+        payments.createIndex({ status: 1, createdAt: -1 }),
+        payments.createIndex({ buyerEmail: 1, createdAt: -1 }),
+        payments.createIndex({ sellerEmail: 1, createdAt: -1 }),
+        users.createIndex({ createdAt: -1 }),
+        users.createIndex({ role: 1, createdAt: -1 }),
+        reviews.createIndex({ productId: 1, createdAt: -1 }),
+        reviews.createIndex({ buyerEmail: 1, productId: 1 }, { unique: true }),
+        reviews.createIndex({ createdAt: -1 }),
+        reviews.createIndex({ rating: 1, createdAt: -1 }),
+        sellerApplications.createIndex({ applicantEmail: 1, status: 1 }),
+        sellerApplications.createIndex({ status: 1, createdAt: -1 }),
+      ]);
+    })();
+    mongoGlobal.__pixelmartDatabaseReadyPromise = databaseReadyPromise;
+    databaseReadyPromise.catch(() => {
+      if (mongoGlobal.__pixelmartDatabaseReadyPromise === databaseReadyPromise) {
+        mongoGlobal.__pixelmartDatabaseReadyPromise = null;
+      }
+      databaseReadyPromise = null;
+    });
+  }
+
+  return databaseReadyPromise;
+}
+
+app.use(async (req, res, next) => {
+  try {
+    await ensureDatabaseReady();
+    return next();
+  } catch (error) {
+    console.error("Database initialization failed:", error?.message || error);
+    return res.status(503).json({ message: "Database unavailable." });
+  }
+});
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3676,6 +3716,17 @@ app.get("/api/dashboard/seller", verifyJWT, requireRole("seller"), async (req, r
   }
 });
 
-app.listen(port, () => {
-  console.log(`Server is running on port ${port}`);
-});
+if (!process.env.VERCEL) {
+  ensureDatabaseReady()
+    .then(() => {
+      app.listen(port, () => {
+        console.log(`Server is running on port ${port}`);
+      });
+    })
+    .catch((error) => {
+      console.error("Failed to start server:", error?.message || error);
+      process.exit(1);
+    });
+}
+
+export default app;
